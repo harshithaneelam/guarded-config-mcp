@@ -205,3 +205,141 @@ FAILED tests/test_mock_api.py::test_07b_tenant_mismatch_put_is_403_and_changes_n
 ============================== 1 failed in 0.73s ==============================
 ```
 Restore: `git checkout -- src/guarded_config/mock_api/app.py` (then `git diff` on the file is empty).
+
+## M2 — MCP read tools
+
+Before the breaks: `git add -A`. Each restore: `git checkout -- src/guarded_config/mcp_server/server.py`
+(then `git diff` on the file is empty). After both restores: `.venv/Scripts/python.exe -m pytest`
+→ `39 passed`.
+
+### a) Out-of-scope check in get_setting → test 7 fails
+
+Edit:
+```
+sed -i '/        if key not in MANIFEST:/,+1d' src/guarded_config/mcp_server/server.py
+```
+```diff
+-        if key not in MANIFEST:
+-            raise ToolError(f"out of scope: '{key}' is not covered; see capabilities")
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_mcp_read_tools.py::test_07_out_of_scope_key_is_refused_without_calling_mock_api"
+```
+```
+============================= test session starts =============================
+platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
+rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collected 1 item
+
+tests\test_mcp_read_tools.py F                                           [100%]
+
+================================== FAILURES ===================================
+________ test_07_out_of_scope_key_is_refused_without_calling_mock_api _________
+
+    async def test_07_out_of_scope_key_is_refused_without_calling_mock_api():
+        async with connect() as (client, _, requests):
+            result = await client.call_tool("get_setting", {"key": "payroll.bank_account"})
+        assert result.is_error is True
+>       assert "out of scope" in error_text(result)
+E       assert 'out of scope' in "Error executing tool get_setting: 'payroll.bank_account' is not set for this tenant"
+E        +  where "Error executing tool get_setting: 'payroll.bank_account' is not set for this tenant" = error_text(CallToolResult(meta={'io.modelcontextprotocol/serverInfo': {'name': 'guarded-config-mcp', 'version': '0.0.1'}}, conten...ot set for this tenant", annotations=None, meta=None)], structured_content=None, is_error=True, result_type='complete'))
+
+tests\test_mcp_read_tools.py:112: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_mcp_read_tools.py::test_07_out_of_scope_key_is_refused_without_calling_mock_api
+============================== 1 failed in 1.47s ==============================
+```
+The out-of-scope key reached the MOCK API (404 → "not set") instead of being refused locally.
+
+### b) Tenant parameter added to get_setting → test 2 fails
+
+Edit:
+```
+sed -i 's/    async def get_setting(key: str) -> dict\[str, Any\]:/    async def get_setting(key: str, tenant_id: str = "acme") -> dict[str, Any]:/' src/guarded_config/mcp_server/server.py
+```
+```diff
+-    async def get_setting(key: str) -> dict[str, Any]:
++    async def get_setting(key: str, tenant_id: str = "acme") -> dict[str, Any]:
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_mcp_read_tools.py::test_02_no_tool_takes_a_tenant_argument"
+```
+```
+============================= test session starts =============================
+platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
+rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collected 1 item
+
+tests\test_mcp_read_tools.py F                                           [100%]
+
+================================== FAILURES ===================================
+___________________ test_02_no_tool_takes_a_tenant_argument ___________________
+
+    async def test_02_no_tool_takes_a_tenant_argument():
+        async with connect() as (client, _, _):
+            tools = (await client.list_tools()).tools
+        for tool in tools:
+            properties = tool.input_schema.get("properties", {})
+>           assert not [name for name in properties if "tenant" in name.lower()], tool.name
+E           AssertionError: get_setting
+E           assert not ['tenant_id']
+
+tests\test_mcp_read_tools.py:75: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_mcp_read_tools.py::test_02_no_tool_takes_a_tenant_argument
+============================== 1 failed in 1.35s ==============================
+```
+
+### c) list_settings filter → test_12 fails
+
+Added in the M2 follow-up, after list_settings was limited to MANIFEST keys. Before the break:
+`git add -A`. After the restore: `.venv/Scripts/python.exe -m pytest` → `41 passed`.
+
+Edit:
+```
+sed -i 's/        settings = \[setting for setting in response.json() if setting\["key"\] in MANIFEST\]/        settings = response.json()  # GUARD-BREAK: MANIFEST filter removed/' src/guarded_config/mcp_server/server.py
+```
+```diff
+-        settings = [setting for setting in response.json() if setting["key"] in MANIFEST]
++        settings = response.json()  # GUARD-BREAK: MANIFEST filter removed
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_mcp_read_tools.py::test_12_list_settings_only_returns_manifest_keys"
+```
+```
+============================= test session starts =============================
+platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
+rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collected 1 item
+
+tests\test_mcp_read_tools.py F                                           [100%]
+
+================================== FAILURES ===================================
+______________ test_12_list_settings_only_returns_manifest_keys _______________
+
+    async def test_12_list_settings_only_returns_manifest_keys():
+        seed = default_seed()
+        seed["acme"]["payroll.bank_account"] = {"value": "XX-1234", "version": 1}
+        async with connect(seed=seed) as (client, _, _):
+            result = await client.call_tool("list_settings", {})
+        assert result.is_error is False
+        listed = result.structured_content
+>       assert listed["count"] == 3
+E       assert 4 == 3
+
+tests\test_mcp_read_tools.py:182: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_mcp_read_tools.py::test_12_list_settings_only_returns_manifest_keys
+============================== 1 failed in 1.15s ==============================
+```
+Restore: `git checkout -- src/guarded_config/mcp_server/server.py` (then `git diff` on the file is empty).
+The unfiltered list returned the off-manifest `payroll.bank_account` setting (count 4).
