@@ -11,7 +11,7 @@ The SaaS configuration API in this project is a MOCK.
 - **M5** — Concurrency + stale-version guard.
 - **M6** — Audit (+ rollback as a stretch goal).
 - **M7** — Per-call cost tracking.
-- **M8** — Guard-break pass, README, demo plan.
+- **M8** — Review docs/guard-checks.md end to end, README, demo plan.
 
 ## Decisions (made by Harshitha, 2026-11-27)
 - **D1** — HR/payroll-style MOCK settings with validation; one tenant fixed per server process, no tool takes `tenant_id`. → [0001](docs/decisions/0001-mock-domain-and-tenancy.md)
@@ -21,9 +21,9 @@ The SaaS configuration API in this project is a MOCK.
 - **D5** — MOCK API is a separate FastAPI app called over httpx; tests use httpx ASGI transport; demo over stdio. → [0005](docs/decisions/0005-mock-boundary-and-transport.md)
 
 ## Guard-break method
-Each guard is disabled by a throwaway edit, its test is shown failing, and the edit is reverted
-with `git checkout`. The output is saved in `docs/guard-checks.md`. There are no disable-guard
-flags in product code.
+Done in the step that builds each guard, not batched in M8: each guard is disabled by a throwaway
+edit, its test is shown failing, and the edit is reverted with `git checkout`. The output is saved
+in `docs/guard-checks.md`. There are no disable-guard flags in product code.
 
 ## Out of scope
 - Real SaaS

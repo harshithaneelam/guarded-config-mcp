@@ -27,3 +27,4 @@ per-call cost tracking. Proof-of-work by Harshitha Neelam, built with Claude Cod
 
 ## Commands
 - Tests: `.venv/Scripts/python.exe -m pytest` (Git Bash, from the repo root)
+- Install: `.venv/Scripts/python.exe -m pip install -r requirements-lock.txt -e ".[dev]"`
