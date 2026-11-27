@@ -407,3 +407,109 @@ FAILED tests/test_stdio_entrypoint.py::test_02_blank_tenant_exits_2 - Asserti...
 ```
 With the silent default the process started as tenant "acme", served until stdin (DEVNULL) closed,
 and exited 0 instead of refusing to start.
+
+## M3 — dry-run proposals
+
+Before the breaks: `git add -A`. Each restore: `git checkout -- <file>` (then `git diff` on the file
+is empty). After all three restores: `.venv/Scripts/python.exe -m pytest` → `102 passed`.
+
+### a) A PUT to the MOCK inside propose_change → test 1 fails
+
+Edit:
+```
+sed -i '/        proposal = store.create_proposal/i\        await http.put(f"/tenants/{tenant_id}/settings/{key}", headers={"X-Mock-Tenant": tenant_id}, json={"value": value, "expected_version": base_version})  # GUARD-BREAK: write in dry run' src/guarded_config/mcp_server/server.py
+```
+```diff
++        await http.put(f"/tenants/{tenant_id}/settings/{key}", headers={"X-Mock-Tenant": tenant_id}, json={"value": value, "expected_version": base_version})  # GUARD-BREAK: write in dry run
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_mcp_propose.py::test_01_propose_records_pending_and_changes_nothing"
+```
+```
+________________ test_01_propose_records_pending_and_changes_nothing _____________
+    ...
+        assert proposal["applied"] is False
+        assert proposal["mock"] is True
+        assert "Nothing was changed" in proposal["next_step"]
+    
+>       assert after == before
+E       AssertionError: assert [{'key': 'app...'version': 1}] == [{'key': 'app...'version': 1}]
+E         
+E         At index 1 diff: {'key': 'leave.annual_days', 'value': 30, 'version': 2} != {'key': 'leave.annual_days', 'value': 24, 'version': 1}
+E         Use -v to get more diff
+tests\test_mcp_propose.py:95: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_mcp_propose.py::test_01_propose_records_pending_and_changes_nothing
+============================== 1 failed in 1.51s ==============================
+```
+The tool's own reply still said `applied: false` and "Nothing was changed"; only the MOCK API's own
+GET (the system of record) showed the write.
+
+### b) Validator call skipped in propose_change → test 4 fails (all 4 cases)
+
+Edit:
+```
+sed -i 's/        if not rule\["validate"\](value):/        if False:  # GUARD-BREAK: validator skipped/' src/guarded_config/mcp_server/server.py
+```
+```diff
+-        if not rule["validate"](value):
++        if False:  # GUARD-BREAK: validator skipped
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_mcp_propose.py::test_04_invalid_value_is_refused_without_http_or_rows"
+```
+```
+collected 4 items
+tests\test_mcp_propose.py FFFF                                           [100%]
+____ test_04_invalid_value_is_refused_without_http_or_rows[annual_days-61] ____
+key = 'leave.annual_days', value = 61
+    async def test_04_invalid_value_is_refused_without_http_or_rows(db_path, key, value):
+        async with connect(db_path) as (client, _, requests):
+            result = await propose(client, key, value)
+>       assert result.is_error is True
+E       AssertionError: assert False is True
+E        +  where False = CallToolResult(meta={'io.modelcontextprotocol/serverInfo': {'name': 'guarded-config-mcp', 'version': '0.0.1'}}, conten...g was changed. A human must approve this change_id before it can be applied.'}, is_error=False, result_type='complete').is_error
+tests\test_mcp_propose.py:138: AssertionError
+(the annual_days-true, annual_days-str and chain-whitespace-name cases fail the same way)
+=========================== short test summary info ===========================
+FAILED tests/test_mcp_propose.py::test_04_invalid_value_is_refused_without_http_or_rows[annual_days-61]
+FAILED tests/test_mcp_propose.py::test_04_invalid_value_is_refused_without_http_or_rows[annual_days-true]
+FAILED tests/test_mcp_propose.py::test_04_invalid_value_is_refused_without_http_or_rows[annual_days-str]
+FAILED tests/test_mcp_propose.py::test_04_invalid_value_is_refused_without_http_or_rows[chain-whitespace-name]
+============================== 4 failed in 2.06s ==============================
+```
+Without the validator, each invalid value was accepted as a pending proposal.
+
+### c) Tenant filter dropped in store.get_proposal → test 8 fails
+
+Edit:
+```
+sed -i '/AND tenant = ?/{s/ AND tenant = ?", (change_id, tenant))/", (change_id,))/;s/$/  # GUARD-BREAK: tenant filter dropped/}' src/guarded_config/mcp_server/store.py
+```
+```diff
+-        row = conn.execute("SELECT * FROM proposals WHERE change_id = ? AND tenant = ?", (change_id, tenant)).fetchone()
++        row = conn.execute("SELECT * FROM proposals WHERE change_id = ?", (change_id,)).fetchone()  # GUARD-BREAK: tenant filter dropped
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_mcp_propose.py::test_08_other_tenant_cannot_see_the_proposal"
+```
+```
+________________ test_08_other_tenant_cannot_see_the_proposal _________________
+    async def test_08_other_tenant_cannot_see_the_proposal(db_path):
+        ...
+        async with connect(db_path, "emptyco", mock_app) as (emptyco, _, _):
+            other = await emptyco.call_tool("get_proposal", {"change_id": change_id})
+            missing = await emptyco.call_tool("get_proposal", {"change_id": missing_id})
+    
+>       assert other.is_error is True
+E       AssertionError: assert False is True
+E        +  where False = CallToolResult(meta={'io.modelcontextprotocol/serverInfo': {'name': 'guarded-config-mcp', 'version': '0.0.1'}}, conten...s': 'pending', 'created_at': '2026-11-27T15:32:09.590966+00:00', 'mock': True}, is_error=False, result_type='complete').is_error
+tests\test_mcp_propose.py:191: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_mcp_propose.py::test_08_other_tenant_cannot_see_the_proposal
+============================== 1 failed in 1.78s ==============================
+```
+Without the filter, the emptyco server returned acme's proposal.

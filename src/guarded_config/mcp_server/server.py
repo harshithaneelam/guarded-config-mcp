@@ -1,8 +1,10 @@
-"""Guarded MCP server over the MOCK SaaS configuration API: read-only tools (M2).
+"""Guarded MCP server over the MOCK SaaS configuration API: read tools and dry-run proposals.
 
 The tenant is fixed when the server is built; no tool takes a tenant argument.
 The MOCK API is reached only over the injected httpx client (decision 0005), so this
-module never imports guarded_config.mock_api.
+module never imports guarded_config.mock_api. The validation rules below are the server's
+own copy of the MOCK's rules (decision 0006); a drift test keeps the two in line.
+propose_change only reads from the MOCK API: it records a pending proposal and never writes.
 """
 
 import importlib.metadata
@@ -15,14 +17,48 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 import guarded_config
+from guarded_config.mcp_server import store
 
 SERVER_NAME = "guarded-config-mcp"
+NEXT_STEP = "Nothing was changed. A human must approve this change_id before it can be applied."
 
-# The settings this server covers, each with its rule in words.
+
+def is_int(value: Any) -> bool:
+    """True for ints; False for bools, which Python treats as ints."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def valid_annual_days(value: Any) -> bool:
+    return is_int(value) and 0 <= value <= 60
+
+
+def valid_cutoff_day(value: Any) -> bool:
+    return is_int(value) and 1 <= value <= 28
+
+
+def valid_approval_chain(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and 1 <= len(value) <= 5
+        and all(isinstance(item, str) and item.strip() != "" for item in value)
+        and len(set(value)) == len(value)
+    )
+
+
+# The settings this server covers: each has its rule in words and the function that checks it.
 MANIFEST = {
-    "leave.annual_days": "Annual leave days per employee: a whole number from 0 to 60.",
-    "payroll.cutoff_day": "Day of the month payroll is cut off: a whole number from 1 to 28.",
-    "approvals.chain": "Approvers in order: 1 to 5 non-blank names, no duplicates.",
+    "leave.annual_days": {
+        "description": "Annual leave days per employee: a whole number from 0 to 60.",
+        "validate": valid_annual_days,
+    },
+    "payroll.cutoff_day": {
+        "description": "Day of the month payroll is cut off: a whole number from 1 to 28.",
+        "validate": valid_cutoff_day,
+    },
+    "approvals.chain": {
+        "description": "Approvers in order: 1 to 5 non-blank names, no duplicates.",
+        "validate": valid_approval_chain,
+    },
 }
 
 
@@ -55,8 +91,9 @@ def build_info() -> dict[str, Any]:
     }
 
 
-def build_server(http: httpx.AsyncClient, tenant_id: str) -> MCPServer:
+def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -> MCPServer:
     info = build_info()  # once: the running build doesn't change
+    store.init_db(db_path)
     server = MCPServer(name=SERVER_NAME, version=guarded_config.__version__)
 
     async def mock_get(path: str) -> httpx.Response:
@@ -68,6 +105,9 @@ def build_server(http: httpx.AsyncClient, tenant_id: str) -> MCPServer:
     def unexpected(response: httpx.Response) -> ToolError:
         return ToolError(f"MOCK API returned unexpected status {response.status_code}")
 
+    def out_of_scope(key: str) -> ToolError:
+        return ToolError(f"out of scope: '{key}' is not covered; see capabilities")
+
     @server.tool()
     async def list_settings() -> dict[str, Any]:
         """List the covered settings (see `capabilities`) for this server's tenant in the MOCK API."""
@@ -75,19 +115,65 @@ def build_server(http: httpx.AsyncClient, tenant_id: str) -> MCPServer:
         if response.status_code != 200:
             raise unexpected(response)
         settings = [setting for setting in response.json() if setting["key"] in MANIFEST]
-        return {"tenant": tenant_id, "count": len(settings), "settings": settings}
+        return {"tenant": tenant_id, "count": len(settings), "settings": settings, "mock": True}
 
     @server.tool()
     async def get_setting(key: str) -> dict[str, Any]:
         """Get one setting (key, value, version). Only keys listed by `capabilities` are covered."""
         if key not in MANIFEST:
-            raise ToolError(f"out of scope: '{key}' is not covered; see capabilities")
+            raise out_of_scope(key)
         response = await mock_get(f"/settings/{key}")
         if response.status_code == 404:
             raise ToolError(f"'{key}' is not set for this tenant")
         if response.status_code != 200:
             raise unexpected(response)
-        return response.json()
+        return {**response.json(), "mock": True}
+
+    @server.tool()
+    async def propose_change(key: str, value: Any) -> dict[str, Any]:
+        """Dry run: record a proposed change for a human to approve. Changes nothing in the MOCK API."""
+        if key not in MANIFEST:
+            raise out_of_scope(key)
+        rule = MANIFEST[key]
+        if not rule["validate"](value):
+            raise ToolError(f"invalid value for '{key}': {rule['description']}")
+
+        response = await mock_get(f"/settings/{key}")
+        if response.status_code == 200:
+            current = response.json()
+            old_value, base_version = current["value"], current["version"]
+        elif response.status_code == 404:
+            old_value, base_version = None, 0
+        else:
+            raise unexpected(response)
+
+        if value == old_value:
+            return {
+                "status": "no_change",
+                "key": key,
+                "current": {"value": old_value, "version": base_version},
+                "mock": True,
+            }
+
+        proposal = store.create_proposal(db_path, tenant_id, key, old_value, base_version, value)
+        return {
+            "change_id": proposal["change_id"],
+            "status": proposal["status"],
+            "key": key,
+            "from": {"value": old_value, "version": base_version},
+            "to": {"value": value},
+            "applied": False,
+            "mock": True,
+            "next_step": NEXT_STEP,
+        }
+
+    @server.tool()
+    async def get_proposal(change_id: str) -> dict[str, Any]:
+        """Get a proposal recorded by propose_change for this server's tenant."""
+        proposal = store.get_proposal(db_path, tenant_id, change_id)
+        if proposal is None:
+            raise ToolError(f"no proposal '{change_id}' for this tenant")
+        return {**proposal, "mock": True}
 
     @server.tool()
     async def capabilities() -> dict[str, Any]:
@@ -95,13 +181,13 @@ def build_server(http: httpx.AsyncClient, tenant_id: str) -> MCPServer:
         return {
             "mock": True,
             "tenant": tenant_id,
-            "read": [{"key": key, "description": rule} for key, rule in MANIFEST.items()],
-            "write": [],
+            "read": [{"key": key, "description": rule["description"]} for key, rule in MANIFEST.items()],
+            "write": [{"tool": "propose_change", "effect": "dry-run: records a pending proposal; changes nothing"}],
             "out_of_scope": [
                 "settings not listed in read",
                 "creating or deleting tenants",
                 "approving changes (humans only)",
-                "any write (not available yet)",
+                "applying changes to the MOCK API (not available yet)",
             ],
         }
 

@@ -8,6 +8,7 @@ Expected values come from the MOCK API itself (the system of record), not from t
 import importlib.metadata
 import json
 import subprocess
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -42,12 +43,13 @@ async def connect(tenant_id="acme", transport=None, seed=None):
         requests.append((request.method, request.url.path, request.headers.get("X-Mock-Tenant")))
 
     transport = transport or httpx.ASGITransport(app=mock_app)
-    async with httpx.AsyncClient(
-        transport=transport, base_url=BASE_URL, event_hooks={"request": [record]}
-    ) as http:
-        server = build_server(http, tenant_id)
-        async with Client(server, raise_exceptions=True) as client:
-            yield client, mock_app, requests
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        async with httpx.AsyncClient(
+            transport=transport, base_url=BASE_URL, event_hooks={"request": [record]}
+        ) as http:
+            server = build_server(http, tenant_id, Path(tmp_dir) / "proposals.db")
+            async with Client(server, raise_exceptions=True) as client:
+                yield client, mock_app, requests
 
 
 async def mock_get(mock_app, path, tenant_id):
@@ -62,10 +64,11 @@ def error_text(result):
     return " ".join(block.text for block in result.content)
 
 
-async def test_01_tool_names_are_exactly_the_read_tools():
+async def test_01_read_tools_are_listed():
+    # The exact full tool set is asserted in test_mcp_propose.py (test 10).
     async with connect() as (client, _, _):
         tools = (await client.list_tools()).tools
-    assert {tool.name for tool in tools} == {"list_settings", "get_setting", "capabilities", "server_info"}
+    assert {"list_settings", "get_setting", "capabilities", "server_info"} <= {tool.name for tool in tools}
 
 
 async def test_02_no_tool_takes_a_tenant_argument():
@@ -85,14 +88,19 @@ async def test_03_list_settings_matches_mock_api():
     expected = [setting for setting in mock_list if setting["key"] in MANIFEST]
     assert len(expected) == 3
     assert result.is_error is False
-    assert result.structured_content == {"tenant": "acme", "count": 3, "settings": expected}
+    assert result.structured_content == {
+        "tenant": "acme",
+        "count": 3,
+        "settings": expected,
+        "mock": True,
+    }
 
 
 async def test_04_list_settings_for_empty_tenant_is_not_an_error():
     async with connect("emptyco") as (client, _, _):
         result = await client.call_tool("list_settings", {})
     assert result.is_error is False
-    assert result.structured_content == {"tenant": "emptyco", "count": 0, "settings": []}
+    assert result.structured_content == {"tenant": "emptyco", "count": 0, "settings": [], "mock": True}
 
 
 async def test_05_get_setting_matches_mock_api():
@@ -100,7 +108,7 @@ async def test_05_get_setting_matches_mock_api():
         result = await client.call_tool("get_setting", {"key": "payroll.cutoff_day"})
         expected = await mock_get(mock_app, "/tenants/acme/settings/payroll.cutoff_day", "acme")
     assert result.is_error is False
-    assert result.structured_content == expected
+    assert result.structured_content == {**expected, "mock": True}
 
 
 async def test_06_get_setting_not_set_is_a_readable_error():
@@ -125,7 +133,9 @@ async def test_08_capabilities_match_mock_api_keys():
     assert result.is_error is False
     assert caps["mock"] is True
     assert caps["tenant"] == "acme"
-    assert caps["write"] == []
+    assert caps["write"] == [
+        {"tool": "propose_change", "effect": "dry-run: records a pending proposal; changes nothing"}
+    ]
     assert {entry["key"] for entry in caps["read"]} == set(VALIDATORS)
 
 
@@ -179,6 +189,7 @@ async def test_12_list_settings_only_returns_manifest_keys():
         result = await client.call_tool("list_settings", {})
     assert result.is_error is False
     listed = result.structured_content
+    assert listed["mock"] is True
     assert listed["count"] == 3
     assert {setting["key"] for setting in listed["settings"]} == {
         "leave.annual_days",

@@ -63,10 +63,11 @@ def test_02_blank_tenant_exits_2():
     assert result.stdout == ""
 
 
-async def test_03_stdio_server_starts_and_degrades_without_mock_api():
+async def test_03_stdio_server_starts_and_degrades_without_mock_api(tmp_path):
     env = dict(os.environ)
     env["GUARDED_TENANT_ID"] = "acme"
     env["GUARDED_MOCK_API_URL"] = NOTHING_LISTENS_HERE
+    env["GUARDED_DB_PATH"] = str(tmp_path / "proposals.db")
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "guarded_config.mcp_server"],
@@ -82,7 +83,14 @@ async def test_03_stdio_server_starts_and_degrades_without_mock_api():
             caps = await client.call_tool("capabilities", {})
             listed = await client.call_tool("list_settings", {})
 
-    assert {tool.name for tool in tools} == {"list_settings", "get_setting", "capabilities", "server_info"}
+    assert {tool.name for tool in tools} == {
+        "list_settings",
+        "get_setting",
+        "capabilities",
+        "server_info",
+        "propose_change",
+        "get_proposal",
+    }
 
     assert info.is_error is False
     assert info.structured_content["git_commit"] == (commit or "unknown")
