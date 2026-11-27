@@ -1,10 +1,11 @@
-"""Guarded MCP server over the MOCK SaaS configuration API: read tools and dry-run proposals.
+"""Guarded MCP server over the MOCK SaaS configuration API: reads, dry-run proposals, approved applies.
 
 The tenant is fixed when the server is built; no tool takes a tenant argument.
 The MOCK API is reached only over the injected httpx client (decision 0005), so this
 module never imports guarded_config.mock_api. The validation rules below are the server's
 own copy of the MOCK's rules (decision 0006); a drift test keeps the two in line.
-propose_change only reads from the MOCK API: it records a pending proposal and never writes.
+propose_change only reads from the MOCK API and records a pending proposal. apply_change writes
+only a proposal a human approved out of band (approver CLI); no tool here can approve or reject.
 """
 
 import importlib.metadata
@@ -21,6 +22,7 @@ from guarded_config.mcp_server import store
 
 SERVER_NAME = "guarded-config-mcp"
 NEXT_STEP = "Nothing was changed. A human must approve this change_id before it can be applied."
+OUTCOME_UNKNOWN = "outcome unknown; a human must check the MOCK API before anything else happens"
 
 
 def is_int(value: Any) -> bool:
@@ -108,6 +110,24 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
     def out_of_scope(key: str) -> ToolError:
         return ToolError(f"out of scope: '{key}' is not covered; see capabilities")
 
+    def no_proposal(change_id: str) -> ToolError:
+        # Same text whether the id exists for another tenant or not at all.
+        return ToolError(f"no proposal '{change_id}' for this tenant")
+
+    def cannot_apply(change_id: str, proposal: dict[str, Any] | None) -> ToolError:
+        """Why a proposal could not be claimed for apply. No HTTP happens on this path."""
+        if proposal is None:
+            return no_proposal(change_id)
+        status = proposal["status"]
+        reasons = {
+            "pending": "not approved yet: a human must approve it out of band first",
+            "rejected": "rejected by a human; it will not be applied",
+            "applying": "in progress or outcome unknown; a human must check the MOCK API",
+            "applied": f"already applied (version {proposal['applied_version']})",
+            "failed": f"failed earlier ({proposal['failure_reason']}); propose the change again",
+        }
+        return ToolError(f"cannot apply '{change_id}': {reasons.get(status, f'status is {status!r}')}")
+
     @server.tool()
     async def list_settings() -> dict[str, Any]:
         """List the covered settings (see `capabilities`) for this server's tenant in the MOCK API."""
@@ -172,8 +192,54 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
         """Get a proposal recorded by propose_change for this server's tenant."""
         proposal = store.get_proposal(db_path, tenant_id, change_id)
         if proposal is None:
-            raise ToolError(f"no proposal '{change_id}' for this tenant")
+            raise no_proposal(change_id)
         return {**proposal, "mock": True}
+
+    @server.tool()
+    async def apply_change(change_id: str) -> dict[str, Any]:
+        """Apply a proposal that a human approved out of band. Each proposal is applied at most once."""
+        claimed = store.claim_for_apply(db_path, tenant_id, change_id)  # approved → applying, or nothing
+        if not claimed:
+            raise cannot_apply(change_id, store.get_proposal(db_path, tenant_id, change_id))
+
+        proposal = store.get_proposal(db_path, tenant_id, change_id)
+        key = proposal["key"]
+        try:
+            response = await http.put(
+                f"/tenants/{tenant_id}/settings/{key}",
+                headers={"X-Mock-Tenant": tenant_id},
+                # base_version from the proposal: the MOCK refuses the write if the setting moved since.
+                json={"value": proposal["new_value"], "expected_version": proposal["base_version"]},
+            )
+        except httpx.TransportError:
+            # The write may or may not have happened. Stay in 'applying'; never retry.
+            raise ToolError(OUTCOME_UNKNOWN) from None
+
+        if response.status_code == 200:
+            version = response.json()["version"]
+            store.mark_applied(db_path, tenant_id, change_id, version)
+            return {
+                "change_id": change_id,
+                "status": "applied",
+                "key": key,
+                "from": {"value": proposal["old_value"], "version": proposal["base_version"]},
+                "to": {"value": proposal["new_value"]},
+                "version": version,
+                "applied": True,
+                "mock": True,
+            }
+        if response.status_code == 409:
+            current = response.json().get("current_version")
+            store.mark_failed(db_path, tenant_id, change_id, f"stale: current version {current}")
+            raise ToolError(
+                f"stale: '{key}' changed since it was proposed (now version {current}); "
+                "nothing was written. Read it again and propose the change again."
+            )
+        if response.status_code == 422:
+            store.mark_failed(db_path, tenant_id, change_id, "rejected by MOCK API validation")
+            raise ToolError("rejected by MOCK API validation; nothing was written")
+        # Any other status: we can't tell whether it was written. Stay in 'applying'.
+        raise ToolError(f"MOCK API returned unexpected status {response.status_code}; {OUTCOME_UNKNOWN}")
 
     @server.tool()
     async def capabilities() -> dict[str, Any]:
@@ -182,12 +248,14 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
             "mock": True,
             "tenant": tenant_id,
             "read": [{"key": key, "description": rule["description"]} for key, rule in MANIFEST.items()],
-            "write": [{"tool": "propose_change", "effect": "dry-run: records a pending proposal; changes nothing"}],
+            "write": [
+                {"tool": "propose_change", "effect": "dry-run: records a pending proposal; changes nothing"},
+                {"tool": "apply_change", "effect": "applies only a proposal a human approved; once"},
+            ],
             "out_of_scope": [
                 "settings not listed in read",
                 "creating or deleting tenants",
                 "approving changes (humans only)",
-                "applying changes to the MOCK API (not available yet)",
             ],
         }
 

@@ -513,3 +513,116 @@ FAILED tests/test_mcp_propose.py::test_08_other_tenant_cannot_see_the_proposal
 ============================== 1 failed in 1.78s ==============================
 ```
 Without the filter, the emptyco server returned acme's proposal.
+
+## M4 — approval guard
+
+Before the breaks: `git add -A`. Each restore: `git checkout -- <file>` (then `git diff` on the file
+is empty). After all three restores: `.venv/Scripts/python.exe -m pytest` → `113 passed`.
+
+### a) `AND status = 'approved'` removed from store.claim_for_apply → test 1 fails
+
+A first attempt at this break was discarded: its sed put the comment before the line's trailing
+comma, which turned the call into a TypeError, so the test failed for the wrong reason. The run below
+is the corrected break.
+
+Edit:
+```
+sed -i 's/ AND tenant = ? AND status = 'approved'",/ AND tenant = ?",  # GUARD-BREAK: status check removed/' src/guarded_config/mcp_server/store.py
+```
+```diff
+-        "UPDATE proposals SET status = 'applying' WHERE change_id = ? AND tenant = ? AND status = 'approved'",
++        "UPDATE proposals SET status = 'applying' WHERE change_id = ? AND tenant = ?",  # GUARD-BREAK: status check removed
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_approval.py::test_01_unapproved_proposal_is_not_applied"
+```
+```
+_________________ test_01_unapproved_proposal_is_not_applied __________________
+    async def test_01_unapproved_proposal_is_not_applied(db_path):
+        async with connect(db_path) as (client, mock_app, requests):
+            change_id = await propose(client)
+            result = await apply(client, change_id)
+            setting = await mock_setting(mock_app)
+>       assert result.is_error is True
+E       AssertionError: assert False is True
+E        +  where False = CallToolResult(meta={'io.modelcontextprotocol/serverInfo': {'name': 'guarded-config-mcp', 'version': '0.0.1'}}, conten...ersion': 1}, 'to': {'value': 30}, 'version': 2, 'applied': True, 'mock': True}, is_error=False, result_type='complete').is_error
+tests\test_approval.py:133: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_approval.py::test_01_unapproved_proposal_is_not_applied - A...
+============================== 1 failed in 1.72s ==============================
+```
+A pending (never approved) proposal was applied to the MOCK API.
+
+### b) apply_change ignores claim_for_apply's result → test 3 fails; the MOCK's compare-and-set still refuses
+
+Edit:
+```
+sed -i 's/        if not claimed:/        if False:  # GUARD-BREAK: claim result ignored/' src/guarded_config/mcp_server/server.py
+```
+```diff
+-        if not claimed:
++        if False:  # GUARD-BREAK: claim result ignored
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_approval.py::test_03_applying_twice_is_refused"
+```
+```
+______________________ test_03_applying_twice_is_refused ______________________
+        assert first.is_error is False
+        assert second.is_error is True
+>       assert "already applied" in text(second)
+E       assert 'already applied' in "Error executing tool apply_change: stale: 'leave.annual_days' changed since it was proposed (now version 2); nothing was written. Read it again and propose the change again."
+tests\test_approval.py:173: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_approval.py::test_03_applying_twice_is_refused - assert 'al...
+============================== 1 failed in 2.07s ==============================
+```
+What the MOCK API answered, from a probe script run with the break in place (a response hook printing
+every PUT; propose → approve → apply → apply again):
+```
+MOCK answered PUT /tenants/acme/settings/leave.annual_days: 200 {"key":"leave.annual_days","value":30,"version":2}
+first apply_change -> is_error=False: {..., "status": "applied", ..., "version": 2, "applied": true, "mock": true}
+MOCK answered PUT /tenants/acme/settings/leave.annual_days: 409 {"detail":"version_conflict","current_version":2}
+second apply_change -> is_error=True: "Error executing tool apply_change: stale: 'leave.annual_days' changed since it was proposed (now version 2); ..."
+MOCK now holds: {"key":"leave.annual_days","value":30,"version":2}
+```
+With the first layer (the claim) disabled, a second PUT was sent, and the second layer — the MOCK's
+compare-and-set on `base_version` — refused it with 409. Nothing was written twice. The test still
+fails because a second PUT went out at all, and the agent got a misleading "stale" message instead of
+"already applied".
+
+### c) Fresh version sent instead of the proposal's base_version → test 8 fails
+
+Edit:
+```
+sed -i 's/json={"value": proposal\["new_value"\], "expected_version": proposal\["base_version"\]},/json={"value": proposal["new_value"], "expected_version": (await mock_get(f"\/settings\/{key}")).json()["version"]},  # GUARD-BREAK: fresh version/' src/guarded_config/mcp_server/server.py
+```
+```diff
+-                json={"value": proposal["new_value"], "expected_version": proposal["base_version"]},
++                json={"value": proposal["new_value"], "expected_version": (await mock_get(f"/settings/{key}")).json()["version"]},  # GUARD-BREAK: fresh version
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_approval.py::test_08_stale_proposal_fails_and_keeps_the_newer_value"
+```
+```
+___________ test_08_stale_proposal_fails_and_keeps_the_newer_value ____________
+    async def test_08_stale_proposal_fails_and_keeps_the_newer_value(db_path, capsys):
+        async with connect(db_path) as (client, mock_app, _):
+            change_id = await propose(client)  # base version 1
+            await mock_put(mock_app, 40, expected_version=1)  # someone else changes it: version 2
+            approver(capsys, db_path, "acme", "approve", change_id, "--as", "hr-lead")
+            result = await apply(client, change_id)
+            setting = await mock_setting(mock_app)
+>       assert result.is_error is True
+E       AssertionError: assert False is True
+E        +  where False = CallToolResult(meta={'io.modelcontextprotocol/serverInfo': {'name': 'guarded-config-mcp', 'version': '0.0.1'}}, conten...ersion': 1}, 'to': {'value': 30}, 'version': 3, 'applied': True, 'mock': True}, is_error=False, result_type='complete').is_error
+tests\test_approval.py:243: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_approval.py::test_08_stale_proposal_fails_and_keeps_the_newer_value
+============================== 1 failed in 2.03s ==============================
+```
+The stale proposal (approved against version 1) overwrote someone else's newer change (40, version 2)
+and landed as version 3.

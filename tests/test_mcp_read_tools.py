@@ -134,7 +134,8 @@ async def test_08_capabilities_match_mock_api_keys():
     assert caps["mock"] is True
     assert caps["tenant"] == "acme"
     assert caps["write"] == [
-        {"tool": "propose_change", "effect": "dry-run: records a pending proposal; changes nothing"}
+        {"tool": "propose_change", "effect": "dry-run: records a pending proposal; changes nothing"},
+        {"tool": "apply_change", "effect": "applies only a proposal a human approved; once"},
     ]
     assert {entry["key"] for entry in caps["read"]} == set(VALIDATORS)
 

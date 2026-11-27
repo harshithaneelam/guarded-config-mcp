@@ -238,7 +238,8 @@ def test_09_drift_server_rules_match_mock_rules(key, value):
     assert MANIFEST[key]["validate"](value) == VALIDATORS[key](value)
 
 
-async def test_10_tool_names_have_no_approve_or_apply(db_path):
+async def test_10_tool_names_have_no_approve_or_reject(db_path):
+    # apply_change exists since M4; approving and rejecting stay out of MCP (decision 0002).
     async with connect(db_path) as (client, _, _):
         names = {tool.name for tool in (await client.list_tools()).tools}
     assert names == {
@@ -248,5 +249,6 @@ async def test_10_tool_names_have_no_approve_or_apply(db_path):
         "server_info",
         "propose_change",
         "get_proposal",
+        "apply_change",
     }
-    assert not [name for name in names if "approve" in name or "apply" in name]
+    assert not [name for name in names if "approve" in name or "reject" in name]
