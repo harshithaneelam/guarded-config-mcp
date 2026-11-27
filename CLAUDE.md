@@ -28,3 +28,6 @@ per-call cost tracking. Proof-of-work by Harshitha Neelam, built with Claude Cod
 ## Commands
 - Tests: `.venv/Scripts/python.exe -m pytest` (Git Bash, from the repo root)
 - Install: `.venv/Scripts/python.exe -m pip install -r requirements-lock.txt -e ".[dev]"`
+- Run MOCK API: `.venv/Scripts/python.exe -m uvicorn guarded_config.mock_api.app:create_app --factory --port 8765`
+- Run MCP server (stdio): `GUARDED_TENANT_ID=acme .venv/Scripts/python.exe -m guarded_config.mcp_server` (Git Bash)
+- Run MCP server (stdio), PowerShell: `$env:GUARDED_TENANT_ID='acme'; .venv\Scripts\python.exe -m guarded_config.mcp_server`

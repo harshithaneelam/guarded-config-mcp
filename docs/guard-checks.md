@@ -343,3 +343,67 @@ FAILED tests/test_mcp_read_tools.py::test_12_list_settings_only_returns_manifest
 ```
 Restore: `git checkout -- src/guarded_config/mcp_server/server.py` (then `git diff` on the file is empty).
 The unfiltered list returned the off-manifest `payroll.bank_account` setting (count 4).
+
+## M2c — entrypoint
+
+Before the break: `git add -A`. Restore: `git checkout -- src/guarded_config/mcp_server/__main__.py`
+(then `git diff` on the file is empty). After the restore: `.venv/Scripts/python.exe -m pytest`
+→ `44 passed`.
+
+### a) Missing-tenant check replaced by a silent default → tests 1 and 2 fail
+
+Edit:
+```
+sed -i 's/    tenant_id = os.environ.get("GUARDED_TENANT_ID", "").strip()$/    tenant_id = os.environ.get("GUARDED_TENANT_ID", "").strip() or "acme"  # GUARD-BREAK: silent default/;/    if not tenant_id:/,+2d' src/guarded_config/mcp_server/__main__.py
+```
+```diff
+-    tenant_id = os.environ.get("GUARDED_TENANT_ID", "").strip()
+-    if not tenant_id:
+-        print("error: GUARDED_TENANT_ID must be set to a non-blank tenant id", file=sys.stderr)
+-        return 2
++    tenant_id = os.environ.get("GUARDED_TENANT_ID", "").strip() or "acme"  # GUARD-BREAK: silent default
+```
+Test:
+```
+.venv/Scripts/python.exe -m pytest "tests/test_stdio_entrypoint.py::test_01_missing_tenant_exits_2" "tests/test_stdio_entrypoint.py::test_02_blank_tenant_exits_2"
+```
+```
+============================= test session starts =============================
+platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
+rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collected 2 items
+
+tests\test_stdio_entrypoint.py FF                                        [100%]
+
+================================== FAILURES ===================================
+_______________________ test_01_missing_tenant_exits_2 ________________________
+
+    def test_01_missing_tenant_exits_2():
+        env = dict(os.environ)
+        env.pop("GUARDED_TENANT_ID", None)
+        result = run_entrypoint(env)
+>       assert result.returncode == 2
+E       AssertionError: assert 0 == 2
+E        +  where 0 = CompletedProcess(args=['C:\Users\preet\projects\lever-ai-guarded-mcp\.venv\Scripts\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
+
+tests\test_stdio_entrypoint.py:52: AssertionError
+________________________ test_02_blank_tenant_exits_2 _________________________
+
+    def test_02_blank_tenant_exits_2():
+        env = dict(os.environ)
+        env["GUARDED_TENANT_ID"] = "   "
+        result = run_entrypoint(env)
+>       assert result.returncode == 2
+E       AssertionError: assert 0 == 2
+E        +  where 0 = CompletedProcess(args=['C:\Users\preet\projects\lever-ai-guarded-mcp\.venv\Scripts\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
+
+tests\test_stdio_entrypoint.py:61: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_stdio_entrypoint.py::test_01_missing_tenant_exits_2 - Asser...
+FAILED tests/test_stdio_entrypoint.py::test_02_blank_tenant_exits_2 - Asserti...
+============================== 2 failed in 3.35s ==============================
+```
+With the silent default the process started as tenant "acme", served until stdin (DEVNULL) closed,
+and exited 0 instead of refusing to start.
