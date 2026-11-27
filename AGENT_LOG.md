@@ -26,3 +26,13 @@ Maintained by Harshitha. Claude Code must not edit this file.
   The correct location is recorded here.
 - Lesson: An agent's citations are claims too. "I read file X at line N" gets checked like code:
   open the line before repeating it.
+
+### 2026-11-27 — M2c manual check (Claude Code as the MCP client) · severity: minor, no code impact
+- What the agent claimed: Asked what the guarded-config server can do, Claude Code (using the
+  server's tools) said the API is a mock "and the server says so in every response ("mock": true)".
+- How it was caught: Checked server.py in review: only `capabilities` and `server_info` return
+  `"mock": true`. `list_settings` and `get_setting` return the settings without that flag.
+- Fix: None yet. Option for a later step: add `"mock": true` to every tool result so the claim
+  becomes true by construction instead of relying on the model's wording.
+- Lesson: An agent summarising tool output can generalise beyond what the tools returned. Check
+  "always / every" claims against the code that produces the output.
