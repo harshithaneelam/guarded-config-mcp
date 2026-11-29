@@ -36,3 +36,15 @@ Maintained by Harshitha. Claude Code must not edit this file.
   becomes true by construction instead of relying on the model's wording.
 - Lesson: An agent summarising tool output can generalise beyond what the tools returned. Check
   "always / every" claims against the code that produces the output.
+
+### 2026-11-29 — Demo rehearsal (Claude Code as the MCP client) · severity: minor, no code impact
+- What the agent claimed: Explaining the cost report, it said the one failed `list_settings` call
+  (2,054 ms, made before the MOCK API was running) took 2 seconds because "the connection [was]
+  timing out".
+- How it was caught: Checked against the code and an earlier measurement. The server's HTTP timeout is
+  5 s (`httpx.Timeout(5.0)` in `mcp_server/__main__.py`), so a timeout would take about 5 s, not 2. In M2c,
+  a connect to a closed local port on this Windows machine measured 2.28 s before `ConnectError`:
+  Windows retries a refused connection before giving up. The error was a refused connection, not a timeout.
+- Fix: None needed in code. The README states the cause correctly.
+- Lesson: When an agent explains a number, check the explanation against the number. "Timeout" and
+  "2 s" can't both be right when the timeout is 5 s.

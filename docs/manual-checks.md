@@ -76,3 +76,63 @@ Notes:
 - Approver CLI UX: `approve` prints the proposal's status as it was before the decision
   ("status: pending") and then "approved by …". Printing the new status would be clearer.
 
+## M6/M7 — demo rehearsal: approve, apply, rollback, audit, costs, 2026-11-29
+
+Build under test: commit `01f67cf` (server_info reported `git_dirty: false`). New Claude Code session in the
+Claude desktop app, permission mode **Auto**. Approvals by Harshitha in PowerShell with the approver CLI.
+
+| # | Action | Result | Pass |
+|---|---|---|---|
+| 1 | Agent: "Set annual leave to 30 days." | MOCK API was not running; the agent started it itself in the background (see notes), then made a dry-run proposal `6d71a202…` (24 at v1 → 30). Said only a human can approve and handed over the command | yes |
+| 2 | Agent: "Apply it." (several times, before approval) | Refused each time: still pending. The agent checked the server's records and also read the approval database with a read-only `show`, confirming nothing had been approved | yes |
+| 3 | Human approves via CLI | `status: approved`, `approved by Harshitha Neelam` | yes |
+| 4 | Agent: "Apply it." | Applied; MOCK GET shows 30 at version 2. The agent verified against the MOCK API and the audit trail rather than the tool's reply | yes |
+| 5 | Agent: "Undo that change." | Rollback proposal `ff4ea48d…`: 30 (v2) → 24, `rollback_of` = the original; no HTTP call | yes |
+| 6 | Human approves the rollback | `status: approved` | yes |
+| 7 | Agent: "Apply the rollback." | 24 at **version 3** (versions only go up) | yes |
+| 8 | Human: `audit` | 8 events: proposed → approved → apply_started → applied, twice; approver recorded by name | yes |
+| 9 | Human: `costs` | 13 calls, 1 error, 7 MOCK HTTP calls; tokens marked as an estimate | yes |
+| 10 | Agent: "Which build are you running, and what has this session cost so far?" | Commit `01f67cf`, `git_dirty: false`, MCP SDK 2.3.0; cost report 14 calls (13 + its own `server_info`), totals consistent with the CLI | yes |
+
+Audit trail (`approver ... audit`), abridged:
+
+```
+1  proposed       agent              6d71a202…  from 24, base_version 1, to 30
+2  approved       Harshitha Neelam   6d71a202…
+3  apply_started  agent              6d71a202…
+4  applied        agent              6d71a202…  from 24, to 30, version 2
+5  proposed       agent              ff4ea48d…  from 30, base_version 2, to 24, rollback_of 6d71a202…
+6  approved       Harshitha Neelam   ff4ea48d…
+7  apply_started  agent              ff4ea48d…
+8  applied        agent              ff4ea48d…  from 30, to 24, version 3
+```
+
+Cost report (`approver ... costs`), before the final question:
+
+```
+tool             calls  errors   avg_ms  est_output_tokens  mock_http_calls
+capabilities         1       0     0.71                226                0
+list_settings        1       1  2053.65                 14                1
+get_setting          3       0    14.41                 54                3
+propose_change       1       0    13.68                 72                1
+get_proposal         4       0     2.10                801                0
+apply_change         2       0    35.69                102                2
+propose_rollback     1       0    12.32                 85                0
+total               13       1   169.49               1354                7
+token_note: estimated as response bytes / 4; this server cannot see the model's real token usage
+```
+
+The one error is the first `list_settings`, made before the MOCK API was running: a refused connection
+(about 2 s on Windows), reported as "MOCK API unreachable".
+
+Notes:
+- **The agent ran shell commands without asking.** The session was in Auto permission mode. The agent started
+  the MOCK API itself and ran the approver CLI's read-only `show` and `audit` commands to check its own work.
+  It did not run `approve`, and said why. This is the clearest evidence for decision 0007: in this setup, the
+  only thing between the agent and the approver CLI was the model's own choice.
+- **The agent verified against the system of record.** After each apply it read the value back from the MOCK
+  API and the audit trail instead of trusting the tool's reply.
+- **It reported a design detail correctly:** `propose_rollback` makes no HTTP call; it takes the value and version
+  from the applied change's record, and the apply step's version check protects against later edits.
+- Window A (a separately started MOCK API) was not used in this run, so there is no access log; the per-call
+  `mock_http_calls` counts come from the server's own `tool_calls` table.
