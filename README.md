@@ -1,23 +1,23 @@
 # guarded-config-mcp
 
-An MCP server that lets an AI agent read and change settings in a SaaS configuration API **without being
-able to change anything a human hasn't approved**. Every write is a dry-run proposal first, a human
-approves it out of band, and the apply step refuses stale, repeated or unapproved changes. Every action is
-audited, and every tool call's cost is recorded.
+I built an MCP server that lets an AI agent read and change settings in a SaaS configuration API, but
+**never change anything a person hasn't approved**. Every write starts as a dry-run proposal. A person
+approves it outside the agent's reach, and only then can the agent apply it, exactly once, and only if
+nobody else has changed the setting in the meantime. Every step is audited, and every tool call is costed.
 
-> **The SaaS configuration API in this repo is a MOCK** (`src/guarded_config/mock_api/`): a small FastAPI
-> app with HR/payroll-style settings for two tenants, kept in memory. It is not a real product.
+> **The SaaS API here is a MOCK** (`src/guarded_config/mock_api/`): a small FastAPI app with HR/payroll-style
+> settings for two tenants, held in memory. It is not a real product.
 
-Built by Harshitha Neelam. Claude Code wrote the code under my direction, one small step at a time; I
-planned and reviewed each step with Claude in a separate chat and reviewed every change before committing
-it. Mistakes the agents made with confidence, and how they were caught, are in [AGENT_LOG.md](AGENT_LOG.md).
+**How I built it:** Claude Code wrote the code, one small step at a time, from prompts I gave it. I planned
+each step and reviewed every report and diff with Claude in a separate chat before committing. The
+confident mistakes the agents made along the way, and how they were caught, are in [AGENT_LOG.md](AGENT_LOG.md).
 
 ## Problem
 
-An agent that changes live configuration for a customer can do real damage with one wrong call: change
-the wrong tenant, write a value that fails validation halfway through an onboarding, apply a change twice,
-or overwrite an edit someone made a minute ago. "The agent said it worked" is not evidence. The question
-this project explores is: **what has to be true of the server for a human to trust an agent with writes?**
+When an agent changes live configuration for a customer, one wrong call is enough to cause damage: the
+wrong tenant, a value that fails halfway through an onboarding, the same change applied twice, or someone's
+edit from a minute ago quietly overwritten. And "the agent says it worked" isn't proof. I wanted to work out
+what a server has to guarantee before I'd let an agent make writes at all.
 
 ## Approach
 
@@ -50,7 +50,7 @@ Tools: `list_settings`, `get_setting`, `capabilities`, `server_info`, `propose_c
 
 ## How to run
 
-Python 3.12+. Commands are for Windows PowerShell; on macOS/Linux use `.venv/bin/python` instead of
+Python 3.12+. I developed on Windows PowerShell; on macOS/Linux use `.venv/bin/python` instead of
 `.venv\Scripts\python.exe`.
 
 ```powershell
@@ -60,7 +60,7 @@ py -3.13 -m venv .venv                      # or: python3 -m venv .venv
 .venv\Scripts\python.exe -m pytest           # 158 passed
 ```
 
-Try it with a real agent:
+To try it with a real agent:
 
 1. Start the MOCK API (leave it running):
    `.venv\Scripts\python.exe -m uvicorn guarded_config.mock_api.app:create_app --factory --port 8765`
@@ -75,51 +75,53 @@ Try it with a real agent:
    .venv\Scripts\python.exe -m guarded_config.approver --db guarded.db --tenant acme costs
    ```
 
-The 60-second demo script is in [docs/demo.md](docs/demo.md).
+My 60-second demo script is in [docs/demo.md](docs/demo.md).
 
 ## Results
 
-- **158 tests pass** (89 test functions, some parametrised), on Windows and on Linux from a clean export of the
-  repo installed only from `requirements-lock.txt`. Most tests use in-memory transports; a few start the real
-  stdio entrypoint or the approver CLI as subprocesses.
-- **Every guard was made to fail before it was trusted: 26 recorded breaks.** For each one, the guard was
-  disabled with a throwaway edit, its test was shown failing for the right reason, and the code was restored.
-  All in [docs/guard-checks.md](docs/guard-checks.md). The ones that taught the most:
-  - With a hidden write inserted into the dry run, the tool **still replied "Nothing was changed"** while the MOCK
-    held the new value. Only reading the MOCK's own state caught it.
-  - With the MOCK's lock broken, **16 of 16 concurrent writes succeeded** and the final version still looked right
-    (every writer computed 1 + 1). Fifteen lost updates were visible only by counting the 200 responses.
+- **158 tests pass** (89 test functions, some parametrised), on Windows and on Linux. The Linux run started
+  from a clean export of the repo installed only from `requirements-lock.txt`. Most tests use in-memory
+  transports; a few start the real stdio entrypoint or the approver CLI as subprocesses.
+- **I made every guard fail on purpose before trusting it: 26 recorded breaks.** For each one I had the guard
+  switched off with a throwaway edit, confirmed its test failed for the right reason, and restored the code.
+  They're all in [docs/guard-checks.md](docs/guard-checks.md). The ones that taught me the most:
+  - With a hidden write slipped into the dry run, the tool **still replied "Nothing was changed"** while the mock
+    already held the new value. Only reading the mock's own state caught it.
+  - With the mock's lock broken, **16 of 16 concurrent writes succeeded**, and the final version number still
+    looked right because every writer computed 1 + 1. Fifteen lost writes only showed up when I counted the
+    200 responses.
   - Sending a freshly read version instead of the proposal's `base_version` let a stale change **overwrite
-    someone else's edit**. A rollback based on a fresh read did the same.
-  - Writing an audit event outside the state change's transaction let an approval commit **with no audit record**.
-- **Concurrency:** claims, approve-vs-reject decisions and the MOCK's compare-and-set each run 20 rounds of 16
-  threads released together; exactly one winner every round, 5 runs in a row. Read-sleep-write versions of each
-  guard lost the race 16 of 16 times.
+    someone else's edit**. A rollback built from a fresh read did the same thing.
+  - Writing an audit event outside the state change's transaction let an approval go through **with no audit
+    record**.
+- **Concurrency:** claims, approve-vs-reject decisions and the mock's compare-and-set each run 20 rounds of 16
+  threads released at the same moment. There was exactly one winner every round, 5 runs in a row. When I swapped
+  each guard for a read-sleep-write version, it lost the race 16 times out of 16.
 - **With a real agent** (Claude Code over stdio, [docs/manual-checks.md](docs/manual-checks.md)): out-of-scope reads
-  never reached the MOCK; an unapproved apply was refused; an approved change applied exactly once; a change
-  approved before someone else edited the setting was refused as stale and their edit survived; a rollback took
-  the setting back to 24 at version 3; the audit trail and cost report matched the session.
+  never reached the mock; an unapproved apply was refused; an approved change applied exactly once; a change
+  approved before someone else edited the same setting was refused as stale, and their edit survived; a rollback
+  took the setting back to 24 at version 3; the audit trail and cost report matched the session.
 
 ## Limits
 
-- **The SaaS API is a MOCK**, in memory, restarted fresh each run. No real product, OAuth/OIDC, browser automation,
-  Kubernetes or multi-process deployment.
+- **The SaaS API is a mock**, in memory, starting fresh each run. There's no real product, OAuth/OIDC, browser
+  automation, Kubernetes or multi-process deployment here.
 - **Approval is out of band only from the MCP side** ([0007](docs/decisions/0007-agent-with-a-shell-and-the-approver.md)).
-  An agent that runs as the same OS user and has a shell can run the approver CLI itself. In the manual checks,
-  Claude Code (in Auto permission mode) ran the CLI's read-only commands and started the MOCK API on its own, but
-  chose not to approve. That was the model's choice, not something the system enforces. In production, approvals
-  belong in a separate service with authenticated approvers. The approver's name (`--as`) is not authenticated here.
-- **Tokens are estimated** (response bytes / 4). The server cannot see the model's real token usage, and every
+  If the agent runs as the same OS user and has a shell, it can run the approver CLI itself. In my last run,
+  Claude Code was in Auto permission mode. It started the mock API on its own and ran the CLI's read-only commands,
+  but chose not to approve. That was the model's choice, not something my system enforces. In production I'd put
+  approvals in a separate service with authenticated approvers. The `--as` name isn't authenticated here.
+- **Token counts are estimates** (response bytes / 4). The server can't see the model's real token usage, and every
   `cost_report` result carries a note saying so.
-- **Validation rules exist twice** (server and MOCK). A drift test compares them on a table of sample values; values
-  outside that table aren't compared. The MOCK still validates on write.
-- **Races were tested with threads in one process.** SQLite's file locking should handle separate processes, but that
-  wasn't tested.
-- **The MCP SDK's middleware API is marked provisional** in mcp 2.3.0; the lock file pins it, and the cost tests would
-  fail if it changed.
-- **No migrations.** A database from an older layout is refused at startup; delete it and start again.
-- **Small things:** approver names aren't trimmed inside a list (`" hr "` and `"hr"` differ); a body that isn't valid
-  JSON gets a 422 from the MOCK before its tenant check; stdio transport only.
+- **The validation rules exist twice**, in the server and in the mock. A drift test compares them on a table of sample
+  values, but values outside that table aren't compared. The mock still validates on write.
+- **I tested races with threads in one process.** SQLite's file locking should handle separate processes too, but I
+  haven't tested that.
+- **The MCP SDK marks its middleware API as provisional** in mcp 2.3.0. The lock file pins the version, and my cost
+  tests would fail if the API changed.
+- **There are no migrations.** A database from an older layout is refused at startup; delete it and start again.
+- **Small things:** approver names inside a list aren't trimmed (`" hr "` and `"hr"` count as different); a request body
+  that isn't valid JSON gets a 422 from the mock before its tenant check; stdio is the only transport.
 
 ## Repo map
 

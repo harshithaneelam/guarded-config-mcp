@@ -4,6 +4,8 @@ Each guard is broken by a throwaway edit, its test is run and shown failing, and
 restored with `git checkout -- <file>` (from the staged copy). The full suite is then rerun green.
 Commands were run in Git Bash from the repo root.
 
+> Local paths in the outputs below are shortened to `<repo>`; nothing else in the output was changed.
+
 ## M1 — MOCK API guards
 
 Before the breaks: `git add -A`. After all three restores: `.venv/Scripts/python.exe -m pytest`
@@ -28,7 +30,7 @@ Test:
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -71,7 +73,7 @@ Test:
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -124,7 +126,7 @@ Test:
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -177,7 +179,7 @@ Test:
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -229,7 +231,7 @@ Test:
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -271,7 +273,7 @@ Test:
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -316,7 +318,7 @@ Test:
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -370,7 +372,7 @@ Test:
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 2 items
@@ -386,7 +388,7 @@ _______________________ test_01_missing_tenant_exits_2 ________________________
         result = run_entrypoint(env)
 >       assert result.returncode == 2
 E       AssertionError: assert 0 == 2
-E        +  where 0 = CompletedProcess(args=['C:\Users\preet\projects\lever-ai-guarded-mcp\.venv\Scripts\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
+E        +  where 0 = CompletedProcess(args=['<repo>\.venv\Scripts\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
 
 tests\test_stdio_entrypoint.py:52: AssertionError
 ________________________ test_02_blank_tenant_exits_2 _________________________
@@ -397,7 +399,7 @@ ________________________ test_02_blank_tenant_exits_2 _________________________
         result = run_entrypoint(env)
 >       assert result.returncode == 2
 E       AssertionError: assert 0 == 2
-E        +  where 0 = CompletedProcess(args=['C:\Users\preet\projects\lever-ai-guarded-mcp\.venv\Scripts\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
+E        +  where 0 = CompletedProcess(args=['<repo>\.venv\Scripts\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
 
 tests\test_stdio_entrypoint.py:61: AssertionError
 =========================== short test summary info ===========================
@@ -658,7 +660,7 @@ Test: `.venv/Scripts/python.exe -m pytest "tests/test_concurrency.py::test_01_on
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -703,7 +705,7 @@ Test: `.venv/Scripts/python.exe -m pytest "tests/test_concurrency.py::test_02_on
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -745,7 +747,7 @@ Test: `.venv/Scripts/python.exe -m pytest "tests/test_concurrency.py::test_03_mo
 ```
 ============================= test session starts =============================
 platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
-rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -928,7 +930,7 @@ cost_report, and its error counts would always be 0.
 Test: `.venv/Scripts/python.exe -m pytest "tests/test_costs.py::test_02_mock_http_calls_counted_per_call"`
 ```
       | Traceback (most recent call last):
-      |   File "C:\Users\preet\projects\lever-ai-guarded-mcp\tests\test_costs.py", line 215, in test_02_mock_http_calls_counted_per_call
+      |   File "<repo>\tests\test_costs.py", line 215, in test_02_mock_http_calls_counted_per_call
       |     assert [row["mock_http_calls"] for row in call_rows(db_path)] == [1, 1, 0, 1, 0, 0]
       | AssertionError: assert [1, 2, 2, 3, 3, 3] == [1, 1, 0, 1, 0, 0]
       |
@@ -953,17 +955,17 @@ count: calls that made no HTTP request (out-of-scope get, get_proposal, refused 
 Test: `.venv/Scripts/python.exe -m pytest "tests/test_costs.py::test_05_telemetry_fails_open"`
 ```
       | Traceback (most recent call last):
-      |   File "C:\Users\preet\projects\lever-ai-guarded-mcp\tests\test_costs.py", line 272, in broken_insert
+      |   File "<repo>\tests\test_costs.py", line 272, in broken_insert
       |     raise sqlite3.OperationalError("simulated: tool_calls insert failed")
       | sqlite3.OperationalError: simulated: tool_calls insert failed
       |
       | The above exception was the direct cause of the following exception:
       |
       | Traceback (most recent call last):
-      |   File "C:\Users\preet\projects\lever-ai-guarded-mcp\tests\test_costs.py", line 276, in test_05_telemetry_fails_open
+      |   File "<repo>\tests\test_costs.py", line 276, in test_05_telemetry_fails_open
       |     got = await client.call_tool("get_setting", {"key": KEY})
       ...
-      |   File "C:\Users\preet\projects\lever-ai-guarded-mcp\.venv\Lib\site-packages\mcp\shared\direct_dispatcher.py", line 282, in _dispatch_request
+      |   File "<repo>\.venv\Lib\site-packages\mcp\shared\direct_dispatcher.py", line 282, in _dispatch_request
       |     raise MCPError(code=INTERNAL_ERROR, message=str(e)) from e
       | mcp.shared.exceptions.MCPError: simulated: tool_calls insert failed
       +------------------------------------
@@ -993,7 +995,7 @@ tests\test_schema_version.py:66: Failed
 ...
 >       assert result.returncode == 2
 E       AssertionError: assert 0 == 2
-E        +  where 0 = CompletedProcess(args=['C:\\Users\\preet\\projects\\lever-ai-guarded-mcp\\.venv\\Scripts\\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
+E        +  where 0 = CompletedProcess(args=['<repo>\\.venv\\Scripts\\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
 
 tests\test_schema_version.py:88: AssertionError
 =========================== short test summary info ===========================
@@ -1064,13 +1066,13 @@ Same script, new entry: `.venv/Scripts/python.exe m7_break.py f`; restore with
 Test: `.venv/Scripts/python.exe -m pytest "tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone" -q --tb=line`
 ```
 E   assert 0 == 2
-C:\Users\preet\projects\lever-ai-guarded-mcp\tests\test_cli_costs.py:105: assert 0 == 2
+<repo>\tests\test_cli_costs.py:105: assert 0 == 2
 ...
 E   sqlite3.OperationalError: no such table: audit_events
-C:\Users\preet\projects\lever-ai-guarded-mcp\src\guarded_config\mcp_server\store.py:135: sqlite3.OperationalError: no such table: audit_events
+<repo>\src\guarded_config\mcp_server\store.py:135: sqlite3.OperationalError: no such table: audit_events
 ...
 E   sqlite3.OperationalError: no such table: tool_calls
-C:\Users\preet\projects\lever-ai-guarded-mcp\src\guarded_config\mcp_server\store.py:331: sqlite3.OperationalError: no such table: tool_calls
+<repo>\src\guarded_config\mcp_server\store.py:331: sqlite3.OperationalError: no such table: tool_calls
 =========================== short test summary info ===========================
 FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[list-m5_layout]
 FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[list-m6_layout]
