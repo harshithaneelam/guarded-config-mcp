@@ -20,6 +20,7 @@ The SaaS configuration API in this project is a MOCK.
 - **D4** — Server-side cost tracking: calls, latency, request/response bytes, ESTIMATED output tokens (labelled estimate). Real model tokens via a demo harness is a stretch goal. → [0004](docs/decisions/0004-cost-tracking.md)
 - **D5** — MOCK API is a separate FastAPI app called over httpx; tests use httpx ASGI transport; demo over stdio. → [0005](docs/decisions/0005-mock-boundary-and-transport.md)
 - **D6** — Dry-run validation: the server keeps its own copy of the rules, guarded by a drift test against the MOCK's rules. → [0006](docs/decisions/0006-dry-run-validation-source.md)
+- **D7** — An agent with a shell could run the approver CLI: documented as a limit (threat model in README), no speed bump. → [0007](docs/decisions/0007-agent-with-a-shell-and-the-approver.md)
 
 ## Guard-break method
 Done in the step that builds each guard, not batched in M8: each guard is disabled by a throwaway

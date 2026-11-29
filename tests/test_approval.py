@@ -295,3 +295,14 @@ def test_11_cli_lists_pending_proposal_in_a_subprocess(db_path):
     )
     assert result.returncode == 0, result.stderr
     assert proposal["change_id"] in result.stdout
+
+
+@pytest.mark.parametrize("command,new_status", [("approve", "approved"), ("reject", "rejected")])
+async def test_12_cli_prints_the_status_after_the_decision(db_path, capsys, command, new_status):
+    async with connect(db_path) as (client, _, _):
+        change_id = await propose(client)
+    code, out, _ = approver(capsys, db_path, "acme", command, change_id, "--as", "hr-lead")
+    assert code == 0
+    assert db_row(db_path, change_id)["status"] == new_status
+    assert f"status:    {new_status}" in out
+    assert "pending" not in out

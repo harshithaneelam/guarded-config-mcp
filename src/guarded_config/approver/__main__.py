@@ -85,16 +85,18 @@ def main(argv: list[str] | None = None) -> int:
     proposal = store.get_proposal(args.db, args.tenant, args.change_id)
     if proposal is None:
         return refuse(f"no proposal '{args.change_id}' for tenant '{args.tenant}'")
-    print_proposal(proposal)
     if args.command == "show":
+        print_proposal(proposal)
         return 0
 
     decision = "approved" if args.command == "approve" else "rejected"
     reason = getattr(args, "reason", None)
-    if not store.decide(args.db, args.tenant, args.change_id, decision, args.name, reason):
-        current = store.get_proposal(args.db, args.tenant, args.change_id)
+    decided = store.decide(args.db, args.tenant, args.change_id, decision, args.name, reason)
+    current = store.get_proposal(args.db, args.tenant, args.change_id)  # re-read: show the status now
+    if not decided:
         return refuse(f"proposal is '{current['status']}'; only a 'pending' proposal can be decided")
-    print(f"{decision} by {args.name.strip()}")
+    print_proposal(current)
+    print(f"{decision} by {current['decided_by']}")
     return 0
 
 

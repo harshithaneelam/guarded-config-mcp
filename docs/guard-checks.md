@@ -626,3 +626,141 @@ FAILED tests/test_approval.py::test_08_stale_proposal_fails_and_keeps_the_newer_
 ```
 The stale proposal (approved against version 1) overwrote someone else's newer change (40, version 2)
 and landed as version 3.
+
+## M5 — concurrency
+
+Each break widens a race window on purpose (read, sleep 0.05 s, then write) so the race is lost
+reliably. The edits were made with a throwaway patch script (exact text replacement, kept in the
+session scratchpad, not in the repo): `.venv/Scripts/python.exe m5_break.py a|b|c`.
+Before the breaks: `git add -A`. Each restore: `git checkout -- <file>` (then `git diff` on the file
+is empty). After all three restores: `.venv/Scripts/python.exe -m pytest` → `119 passed`.
+Flakiness check on the restored code: `tests/test_concurrency.py` 5 runs in a row → 4/4 passed each
+run (20/20); slowest test 5.54 s (test_01); each run 13.3–13.7 s.
+
+### a) store.claim_for_apply as read-sleep-write → test 1 fails: 16 winners of 16 threads
+
+```diff
+-    return update_one(
+-        path,
+-        "UPDATE proposals SET status = 'applying' WHERE change_id = ? AND tenant = ? AND status = 'approved'",
+-        (change_id, tenant),
+-    )
++    import time  # GUARD-BREAK: read-sleep-write, unconditional UPDATE
++    with closing(open_db(path)) as conn, conn:
++        row = conn.execute("SELECT status FROM proposals WHERE change_id = ? AND tenant = ?", (change_id, tenant)).fetchone()
++        time.sleep(0.05)
++        if row is None or row["status"] != "approved":
++            return False
++        conn.execute("UPDATE proposals SET status = 'applying' WHERE change_id = ? AND tenant = ?", (change_id, tenant))
++        return True
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_concurrency.py::test_01_only_one_thread_claims_an_approved_proposal"`
+```
+============================= test session starts =============================
+platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
+rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collected 1 item
+tests\test_concurrency.py F                                              [100%]
+================================== FAILURES ===================================
+_____________ test_01_only_one_thread_claims_an_approved_proposal _____________
+tests\test_concurrency.py:80: in test_01_only_one_thread_claims_an_approved_proposal
+    assert results.count(True) == 1, f"round {round_}: {results.count(True)} winners"
+E   AssertionError: round 0: 16 winners
+E   assert 16 == 1
+E    +  where 16 = <built-in method count of list object at 0x000001B91503A940>(True)
+E    +    where <built-in method count of list object at 0x000001B91503A940> = [True, True, True, True, True, True, ...].count
+=========================== short test summary info ===========================
+FAILED tests/test_concurrency.py::test_01_only_one_thread_claims_an_approved_proposal
+============================== 1 failed in 1.35s ==============================
+```
+Every thread read 'approved' before any of them wrote, so all 16 "claimed" the same proposal.
+
+### b) store.decide as read-sleep-write → test 2 fails: 16 winners of 16 threads
+
+```diff
+-    return update_one(
+-        path,
+-        "UPDATE proposals SET status = ?, decided_by = ?, decided_at = ?, decision_reason = ?"
+-        " WHERE change_id = ? AND tenant = ? AND status = 'pending'",
+-        (decision, by.strip(), now(), reason, change_id, tenant),
+-    )
++    import time  # GUARD-BREAK: read-sleep-write, unconditional UPDATE
++    with closing(open_db(path)) as conn, conn:
++        row = conn.execute("SELECT status FROM proposals WHERE change_id = ? AND tenant = ?", (change_id, tenant)).fetchone()
++        time.sleep(0.05)
++        if row is None or row["status"] != "pending":
++            return False
++        conn.execute(
++            "UPDATE proposals SET status = ?, decided_by = ?, decided_at = ?, decision_reason = ?"
++            " WHERE change_id = ? AND tenant = ?",
++            (decision, by.strip(), now(), reason, change_id, tenant),
++        )
++        return True
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_concurrency.py::test_02_only_one_decision_wins"`
+```
+============================= test session starts =============================
+platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
+rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collected 1 item
+tests\test_concurrency.py F                                              [100%]
+================================== FAILURES ===================================
+_______________________ test_02_only_one_decision_wins ________________________
+tests\test_concurrency.py:93: in test_02_only_one_decision_wins
+    assert len(winners) == 1, f"round {round_}: {len(winners)} winners"
+E   AssertionError: round 0: 16 winners
+E   assert 16 == 1
+E    +  where 16 = len([('approved', 'approver-0'), ('rejected', 'rejecter-0'), ('approved', 'approver-1'), ('rejected', 'rejecter-1'), ('approved', 'approver-2'), ('rejected', 'rejecter-2'), ...])
+=========================== short test summary info ===========================
+FAILED tests/test_concurrency.py::test_02_only_one_decision_wins - AssertionE...
+============================== 1 failed in 1.54s ==============================
+```
+All 8 approvers and all 8 rejecters were told they won; the stored row shows only the last writer.
+
+### c) MOCK PUT: version check moved outside the lock, sleep before the write → test 3 fails: 16 winners of 16 PUTs
+
+```diff
+-        with lock:  # compare-and-set: the version check and the write happen together
+-            current = settings[key]["version"] if key in settings else 0
+-            if body.expected_version != current:
+-                return JSONResponse(
+-                    status_code=409,
+-                    content={"detail": "version_conflict", "current_version": current},
+-                )
++        import time  # GUARD-BREAK: version check moved outside the lock, sleep before the write
++        current = settings[key]["version"] if key in settings else 0
++        if body.expected_version != current:
++            return JSONResponse(
++                status_code=409,
++                content={"detail": "version_conflict", "current_version": current},
++            )
++        time.sleep(0.05)
++        with lock:
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_concurrency.py::test_03_mock_compare_and_set_lets_one_put_win"`
+```
+============================= test session starts =============================
+platform win32 -- Python 3.13.2, pytest-9.2.0, pluggy-1.7.0
+rootdir: C:\Users\preet\projects\lever-ai-guarded-mcp
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collected 1 item
+tests\test_concurrency.py F                                              [100%]
+================================== FAILURES ===================================
+________________ test_03_mock_compare_and_set_lets_one_put_win ________________
+tests\test_concurrency.py:112: in test_03_mock_compare_and_set_lets_one_put_win
+    assert statuses.count(200) == 1, f"round {round_}: {statuses.count(200)} winners"
+E   AssertionError: round 0: 16 winners
+E   assert 16 == 1
+E    +  where 16 = <built-in method count of list object at 0x0000023FD6BC8780>(200)
+E    +    where <built-in method count of list object at 0x0000023FD6BC8780> = [200, 200, 200, 200, 200, 200, ...].count
+=========================== short test summary info ===========================
+FAILED tests/test_concurrency.py::test_03_mock_compare_and_set_lets_one_put_win
+============================== 1 failed in 1.20s ==============================
+```
+All 16 PUTs passed the version check on version 1 and all got 200; each wrote version 2, so the
+version number alone would not reveal that 15 writes were lost.
