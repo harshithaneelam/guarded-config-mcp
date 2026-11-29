@@ -6,6 +6,7 @@
 ![python](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue)
 ![mcp](https://img.shields.io/badge/MCP%20Python%20SDK-2.3.0-informational)
 ![api](https://img.shields.io/badge/SaaS%20API-MOCK-lightgrey)
+[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **The configuration API in this repo is a mock** (`src/guarded_config/mock_api/`): a small FastAPI app with
 > HR/payroll-style settings for two tenants, held in memory. It is not a real product.
@@ -210,3 +211,7 @@ docs/
   demo.md          60-second demo script
 AGENT_LOG.md       confident agent mistakes, how they were caught, the fix
 ```
+
+## License
+
+[MIT](LICENSE) © 2026 Harshitha Neelam

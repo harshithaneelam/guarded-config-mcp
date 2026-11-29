@@ -7,6 +7,7 @@ name = "guarded-config-mcp"
 version = "0.0.1"
 description = "Guarded MCP server for a MOCK SaaS configuration API."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi",
