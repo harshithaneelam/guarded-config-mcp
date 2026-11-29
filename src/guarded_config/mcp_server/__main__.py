@@ -14,6 +14,7 @@ import sys
 
 import httpx
 
+from guarded_config.mcp_server import store
 from guarded_config.mcp_server.server import build_server
 
 DEFAULT_MOCK_API_URL = "http://127.0.0.1:8765"
@@ -34,7 +35,11 @@ def main() -> int:
         return 2
     mock_api_url = os.environ.get("GUARDED_MOCK_API_URL") or DEFAULT_MOCK_API_URL
     db_path = os.environ.get("GUARDED_DB_PATH") or DEFAULT_DB_PATH
-    asyncio.run(serve(tenant_id, mock_api_url, db_path))
+    try:
+        asyncio.run(serve(tenant_id, mock_api_url, db_path))
+    except store.SchemaMismatch as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     return 0
 
 

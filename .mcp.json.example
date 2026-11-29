@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "guarded-config": {
+      "type": "stdio",
+      "command": "<ABSOLUTE PATH TO REPO>/.venv/Scripts/python.exe",
+      "args": ["-m", "guarded_config.mcp_server"],
+      "env": {
+        "GUARDED_TENANT_ID": "acme",
+        "GUARDED_MOCK_API_URL": "http://127.0.0.1:8765",
+        "GUARDED_DB_PATH": "<ABSOLUTE PATH TO REPO>/guarded.db"
+      }
+    }
+  }
+}

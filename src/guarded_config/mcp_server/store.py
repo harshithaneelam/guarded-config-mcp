@@ -12,16 +12,23 @@ Audit: audit_events is append-only (triggers refuse UPDATE and DELETE). A state 
 event on the same connection, in the same transaction, so both happen or neither does.
 Refusals change no state and are recorded on their own with record_event.
 
-No migrations: a database created before a column or table was added must be deleted and recreated.
+Telemetry: tool_calls holds one row per MCP tool call (decision 0004). It is not append-only and
+not part of any audit transaction; the server writes it fail-open.
+
+No migrations. A new database is stamped with PRAGMA user_version = SCHEMA_VERSION; a file that
+already has tables under another version is refused (SchemaMismatch) and must be deleted or migrated.
 """
 
 import json
+import math
 import sqlite3
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+SCHEMA_VERSION = 3  # bump whenever SCHEMA changes in a way an older file would not match
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS proposals (
@@ -49,7 +56,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
     change_id TEXT,
     event     TEXT NOT NULL CHECK (event IN
                   ('proposed', 'propose_refused', 'approved', 'rejected', 'decide_refused',
-                   'applied', 'apply_refused', 'apply_failed', 'apply_outcome_unknown')),
+                   'apply_started', 'applied', 'apply_refused', 'apply_failed', 'apply_outcome_unknown')),
     actor     TEXT NOT NULL,
     details   TEXT NOT NULL
 );
@@ -61,6 +68,19 @@ CREATE TRIGGER IF NOT EXISTS audit_events_no_delete BEFORE DELETE ON audit_event
 BEGIN
     SELECT RAISE(ABORT, 'audit_events is append-only');
 END;
+CREATE TABLE IF NOT EXISTS tool_calls (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    at                TEXT,
+    tenant            TEXT,
+    tool              TEXT,
+    ok                INTEGER,
+    duration_ms       REAL,
+    request_bytes     INTEGER,
+    response_bytes    INTEGER,
+    est_output_tokens INTEGER,
+    mock_http_calls   INTEGER,
+    error             TEXT NULL
+);
 """
 DECISIONS = ("approved", "rejected")
 AGENT = "agent"  # actor for everything the MCP server does; CLI decisions use the approver's name
@@ -76,10 +96,21 @@ def open_db(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+class SchemaMismatch(Exception):
+    """The database file has tables, but not the layout this build expects."""
+
+
 def init_db(path: str | Path) -> None:
     # executescript runs several statements and commits them; closing() closes the connection.
     with closing(open_db(path)) as conn:
-        conn.executescript(SCHEMA)
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        has_tables = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'").fetchone() is not None
+        if has_tables and version != SCHEMA_VERSION:
+            raise SchemaMismatch(
+                f"database {path} has layout version {version}, but this build needs {SCHEMA_VERSION}; "
+                "delete the file or migrate it"
+            )
+        conn.executescript(SCHEMA + f"PRAGMA user_version = {SCHEMA_VERSION};")
 
 
 def insert_event(
@@ -219,13 +250,15 @@ def decide(
 
 
 def claim_for_apply(path: str | Path, tenant: str, change_id: str) -> bool:
-    """approved → applying. Only one caller can win this for a given proposal.
-    No event of its own: apply_change follows it with applied, apply_failed or apply_outcome_unknown."""
+    """approved → applying, with an apply_started event in the same transaction. Only one caller can
+    win this for a given proposal. apply_change follows it with applied, apply_failed or
+    apply_outcome_unknown; if the process dies first, apply_started is the last event in the trail."""
     return update_one(
         path,
         "UPDATE proposals SET status = 'applying' WHERE change_id = ? AND tenant = ? AND status = 'approved'",
         (change_id, tenant),
-        None,
+        {"at": now(), "tenant": tenant, "change_id": change_id, "event": "apply_started", "actor": AGENT,
+         "details": {}},
     )
 
 
@@ -252,3 +285,49 @@ def mark_failed(path: str | Path, tenant: str, change_id: str, reason: str) -> b
         {"at": now(), "tenant": tenant, "change_id": change_id, "event": "apply_failed", "actor": AGENT,
          "details": {"reason": reason}},
     )
+
+
+def record_tool_call(
+    path: str | Path,
+    *,
+    at: str,
+    tenant: str,
+    tool: str,
+    ok: bool,
+    duration_ms: float,
+    request_bytes: int,
+    response_bytes: int,
+    mock_http_calls: int,
+    error: str | None,
+) -> None:
+    """One tool_calls row. est_output_tokens is an ESTIMATE: ceil(response_bytes / 4)."""
+    with closing(open_db(path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tool_calls (at, tenant, tool, ok, duration_ms, request_bytes, response_bytes,"
+            " est_output_tokens, mock_http_calls, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (at, tenant, tool, int(ok), duration_ms, request_bytes, response_bytes,
+             math.ceil(response_bytes / 4), mock_http_calls, error),
+        )
+
+
+def cost_report(path: str | Path, tenant: str) -> dict[str, Any]:
+    """Per-tool and total sums over this tenant's tool_calls rows; tools in first-call order."""
+    with closing(open_db(path)) as conn:
+        first = conn.execute("SELECT at FROM tool_calls WHERE tenant = ? ORDER BY id LIMIT 1", (tenant,)).fetchone()
+        rows = conn.execute(
+            "SELECT tool, COUNT(*) AS calls, SUM(1 - ok) AS errors, SUM(duration_ms) AS total_ms,"
+            " SUM(request_bytes) AS request_bytes, SUM(response_bytes) AS response_bytes,"
+            " SUM(est_output_tokens) AS est_output_tokens, SUM(mock_http_calls) AS mock_http_calls"
+            " FROM tool_calls WHERE tenant = ? GROUP BY tool ORDER BY MIN(id)",
+            (tenant,),
+        ).fetchall()
+    tools = {}
+    for row in rows:
+        entry = dict(row)
+        del entry["tool"]
+        entry["avg_ms"] = entry["total_ms"] / entry["calls"]
+        tools[row["tool"]] = entry
+    fields = ("calls", "errors", "total_ms", "request_bytes", "response_bytes", "est_output_tokens", "mock_http_calls")
+    totals: dict[str, Any] = {field: sum(entry[field] for entry in tools.values()) for field in fields}
+    totals["avg_ms"] = totals["total_ms"] / totals["calls"] if totals["calls"] else 0.0
+    return {"tenant": tenant, "since": None if first is None else first["at"], "tools": tools, "totals": totals}

@@ -8,10 +8,17 @@ propose_change only reads from the MOCK API and records a pending proposal. appl
 only a proposal a human approved out of band (approver CLI); no tool here can approve or reject.
 propose_rollback is a dry run too: it records a pending proposal that undoes an applied one.
 Every state change and every refusal is recorded in the store's append-only audit trail.
+Every tool call, refusals included, gets a tool_calls telemetry row (decision 0004), written by
+SDK middleware around tools/call so the tool functions and their input schemas are untouched.
+Telemetry fails open; audit stays fail-closed.
 """
 
 import importlib.metadata
+import json
 import subprocess
+import sys
+import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +32,7 @@ from guarded_config.mcp_server import store
 SERVER_NAME = "guarded-config-mcp"
 NEXT_STEP = "Nothing was changed. A human must approve this change_id before it can be applied."
 OUTCOME_UNKNOWN = "outcome unknown; a human must check the MOCK API before anything else happens"
+TOKEN_NOTE = "estimated as response bytes / 4; this server cannot see the model's real token usage"
 
 
 def is_int(value: Any) -> bool:
@@ -98,7 +106,65 @@ def build_info() -> dict[str, Any]:
 def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -> MCPServer:
     info = build_info()  # once: the running build doesn't change
     store.init_db(db_path)
-    server = MCPServer(name=SERVER_NAME, version=guarded_config.__version__)
+
+    # HTTP requests made during the current tool call. Per server, so two servers sharing one
+    # httpx client never count each other's requests. Holds a one-item list (not an int) so
+    # increments made in a task the SDK spawns for the tool are still seen here.
+    http_calls: ContextVar[list[int] | None] = ContextVar("mock_http_calls", default=None)
+
+    async def count_http_request(request: httpx.Request) -> None:
+        counter = http_calls.get()
+        if counter is not None:
+            counter[0] += 1
+
+    http.event_hooks["request"].append(count_http_request)
+
+    def log_call(tool: str, arguments: Any, at: str, started: float, counter: list[int], result: Any,
+                 raised: str | None) -> None:
+        """Write one tool_calls row. Fails open: any error here is one stderr line, never the caller's."""
+        try:
+            duration_ms = (time.perf_counter() - started) * 1000
+            if raised is not None:
+                ok, response = False, raised
+            elif result.get("isError"):
+                ok, response = False, " ".join(block.get("text", "") for block in result.get("content", []))
+            else:
+                ok, response = True, json.dumps(result.get("structuredContent"))
+            store.record_tool_call(
+                db_path,
+                at=at,
+                tenant=tenant_id,
+                tool=tool,
+                ok=ok,
+                duration_ms=duration_ms,
+                request_bytes=len(json.dumps(arguments).encode()),
+                response_bytes=len(response.encode()),
+                mock_http_calls=counter[0],
+                error=None if ok else response,
+            )
+        except Exception as error:
+            print(f"telemetry: tool_calls row for {tool!r} not written: {error!r}", file=sys.stderr)
+
+    async def track_tool_calls(ctx: Any, call_next: Any) -> Any:
+        """SDK middleware (MCPServer(middleware=...)): times each tools/call and logs it. Everything
+        else passes straight through. A ToolError reaches here as an isError result, not a raise."""
+        if ctx.method != "tools/call":
+            return await call_next(ctx)
+        params = ctx.params or {}
+        tool, arguments = str(params.get("name")), params.get("arguments") or {}
+        at, started, counter = store.now(), time.perf_counter(), [0]
+        token = http_calls.set(counter)
+        try:
+            result = await call_next(ctx)
+        except Exception as error:  # a protocol-level failure, e.g. malformed params
+            log_call(tool, arguments, at, started, counter, None, str(error))
+            raise
+        finally:
+            http_calls.reset(token)
+        log_call(tool, arguments, at, started, counter, result, None)
+        return result
+
+    server = MCPServer(name=SERVER_NAME, version=guarded_config.__version__, middleware=[track_tool_calls])
 
     async def mock_get(path: str) -> httpx.Response:
         try:
@@ -304,7 +370,13 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
         return {
             "mock": True,
             "tenant": tenant_id,
-            "read": [{"key": key, "description": rule["description"]} for key, rule in MANIFEST.items()],
+            "read": [
+                *({"key": key, "description": rule["description"]} for key, rule in MANIFEST.items()),
+                {
+                    "tool": "cost_report",
+                    "effect": "per-tool call counts, latency and bytes; token counts are estimates",
+                },
+            ],
             "write": [
                 {"tool": "propose_change", "effect": "dry-run: records a pending proposal; changes nothing"},
                 {"tool": "apply_change", "effect": "applies only a proposal a human approved; once"},
@@ -319,6 +391,12 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
                 "approving changes (humans only)",
             ],
         }
+
+    @server.tool()
+    async def cost_report() -> dict[str, Any]:
+        """Per-tool calls, errors, latency, bytes and MOCK HTTP calls for this tenant, from the server's
+        own tool_calls log. Token counts are ESTIMATES. This call is logged after it returns."""
+        return {**store.cost_report(db_path, tenant_id), "token_note": TOKEN_NOTE, "mock": True}
 
     @server.tool()
     async def server_info() -> dict[str, Any]:

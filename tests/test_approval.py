@@ -275,6 +275,7 @@ async def test_10_no_tool_can_approve_or_reject(db_path):
         "get_proposal",
         "apply_change",
         "propose_rollback",
+        "cost_report",
     }
     for tool in tools:
         names = [tool.name, *tool.input_schema.get("properties", {})]

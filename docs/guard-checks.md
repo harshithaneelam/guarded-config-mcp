@@ -871,3 +871,177 @@ FAILED tests/test_audit.py::test_10_rollback_after_someone_else_edited_fails_sta
 The same break rerun with `--showlocals` printed the MOCK's own GET:
 `setting = {'key': 'leave.annual_days', 'value': 24, 'version': 4}`. The rollback silently
 overwrote the other person's 35 (version 3) with 24; the proposal's "from" still claimed 30.
+
+## M7 — cost tracking
+
+Same method as M6: a throwaway patch script (exact text replacement, kept in the session
+scratchpad, not in the repo): `.venv/Scripts/python.exe m7_break.py a|b|c|d|e`.
+Before the breaks: `git add -A`. Each restore: `git checkout -- <file>` (then `git diff` on the file
+is empty). After all five restores: `.venv/Scripts/python.exe -m pytest` → `143 passed`.
+Breaks a–c are the cost-tracking guards; d and e are the two M6 follow-ups.
+
+### a) No tool_calls row when the tool raises ToolError → test 1 fails
+
+```diff
+             elif result.get("isError"):
+-                ok, response = False, " ".join(block.get("text", "") for block in result.get("content", []))
++                return  # GUARD-BREAK: no tool_calls row when the tool raised ToolError
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_costs.py::test_01_one_row_per_call_in_order_with_ok_flags"`
+```
+        rows = call_rows(db_path)
+>       assert [row["tool"] for row in rows] == [
+            "list_settings",
+            "get_setting",
+            "get_setting",
+            "propose_change",
+            "get_proposal",
+            "apply_change",
+        ]
+E       AssertionError: assert ['list_settin...get_proposal'] == ['list_settin...apply_change']
+E
+E         At index 2 diff: 'propose_change' != 'get_setting'
+E         Right contains 2 more items, first extra item: 'get_proposal'
+E         Use -v to get more diff
+
+tests\test_costs.py:189: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_costs.py::test_01_one_row_per_call_in_order_with_ok_flags
+============================== 1 failed in 1.31s ==============================
+```
+The out-of-scope get_setting and the refused apply_change left no row. Refusals would vanish from
+cost_report, and its error counts would always be 0.
+
+### b) One global HTTP counter that is never reset → test 2 fails
+
+```diff
++GLOBAL_HTTP_CALLS = [0]  # GUARD-BREAK: one global HTTP counter, never reset
+ ...
+     async def count_http_request(request: httpx.Request) -> None:
+-        counter = http_calls.get()
++        counter = GLOBAL_HTTP_CALLS  # GUARD-BREAK
+         if counter is not None:
+ ...
+-        at, started, counter = store.now(), time.perf_counter(), [0]
++        at, started, counter = store.now(), time.perf_counter(), GLOBAL_HTTP_CALLS  # GUARD-BREAK
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_costs.py::test_02_mock_http_calls_counted_per_call"`
+```
+      | Traceback (most recent call last):
+      |   File "C:\Users\preet\projects\lever-ai-guarded-mcp\tests\test_costs.py", line 215, in test_02_mock_http_calls_counted_per_call
+      |     assert [row["mock_http_calls"] for row in call_rows(db_path)] == [1, 1, 0, 1, 0, 0]
+      | AssertionError: assert [1, 2, 2, 3, 3, 3] == [1, 1, 0, 1, 0, 0]
+      |
+      |   At index 1 diff: 2 != 1
+      |   Use -v to get more diff
+      +------------------------------------
+=========================== short test summary info ===========================
+FAILED tests/test_costs.py::test_02_mock_http_calls_counted_per_call - Assert...
+============================== 1 failed in 1.17s ==============================
+```
+The assertion runs inside `async with Client(...)`, so pytest shows it wrapped in the SDK's
+ExceptionGroup; the outer frames are trimmed here. Each row got the running total, not its own
+count: calls that made no HTTP request (out-of-scope get, get_proposal, refused apply) were charged 2 or 3.
+
+### c) The tool_calls insert error propagates → test 5 fails
+
+```diff
+         except Exception as error:
+-            print(f"telemetry: tool_calls row for {tool!r} not written: {error!r}", file=sys.stderr)
++            raise  # GUARD-BREAK: the telemetry insert error propagates to the caller
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_costs.py::test_05_telemetry_fails_open"`
+```
+      | Traceback (most recent call last):
+      |   File "C:\Users\preet\projects\lever-ai-guarded-mcp\tests\test_costs.py", line 272, in broken_insert
+      |     raise sqlite3.OperationalError("simulated: tool_calls insert failed")
+      | sqlite3.OperationalError: simulated: tool_calls insert failed
+      |
+      | The above exception was the direct cause of the following exception:
+      |
+      | Traceback (most recent call last):
+      |   File "C:\Users\preet\projects\lever-ai-guarded-mcp\tests\test_costs.py", line 276, in test_05_telemetry_fails_open
+      |     got = await client.call_tool("get_setting", {"key": KEY})
+      ...
+      |   File "C:\Users\preet\projects\lever-ai-guarded-mcp\.venv\Lib\site-packages\mcp\shared\direct_dispatcher.py", line 282, in _dispatch_request
+      |     raise MCPError(code=INTERNAL_ERROR, message=str(e)) from e
+      | mcp.shared.exceptions.MCPError: simulated: tool_calls insert failed
+      +------------------------------------
+=========================== short test summary info ===========================
+FAILED tests/test_costs.py::test_05_telemetry_fails_open - MCPError(-32603, '...
+============================== 1 failed in 1.07s ==============================
+```
+The get_setting itself succeeded (its MOCK GET was made), but the caller got a JSON-RPC internal
+error instead of the setting. For propose_change, the proposal would already be stored while the
+agent saw a failure, which invites a duplicate proposal.
+
+### d) Follow-up b: user_version check removed → both wrong-layout tests fail
+
+```diff
+-        if has_tables and version != SCHEMA_VERSION:
++        if False:  # GUARD-BREAK: user_version check removed
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_schema_version.py::test_02_old_layout_makes_build_server_raise_and_leaves_the_file_alone" "tests/test_schema_version.py::test_03_entrypoint_exits_2_on_old_layout"`
+```
+    def test_02_old_layout_makes_build_server_raise_and_leaves_the_file_alone(old_db):
+        http = httpx.AsyncClient(base_url="http://mock-api")  # never used: build_server stops first
+>       with pytest.raises(store.SchemaMismatch) as raised:
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE SchemaMismatch
+
+tests\test_schema_version.py:66: Failed
+...
+>       assert result.returncode == 2
+E       AssertionError: assert 0 == 2
+E        +  where 0 = CompletedProcess(args=['C:\\Users\\preet\\projects\\lever-ai-guarded-mcp\\.venv\\Scripts\\python.exe', '-m', 'guarded_config.mcp_server'], returncode=0, stdout='', stderr='').returncode
+
+tests\test_schema_version.py:88: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_schema_version.py::test_02_old_layout_makes_build_server_raise_and_leaves_the_file_alone
+FAILED tests/test_schema_version.py::test_03_entrypoint_exits_2_on_old_layout
+============================== 2 failed in 2.56s ==============================
+```
+The server started on the M5 file without a word. That file's proposals table has no rollback_of
+column, so the first propose_change would have failed at the INSERT instead of at startup.
+
+### e) Follow-up a: apply_started written on a separate connection after the claim commits → test 14 fails
+
+```diff
+-    return update_one(
++    # GUARD-BREAK: the claim commits first; apply_started goes on a separate connection afterwards
++    claimed = update_one(
+         path,
+         "UPDATE proposals SET status = 'applying' WHERE change_id = ? AND tenant = ? AND status = 'approved'",
+         (change_id, tenant),
+-        {"at": now(), "tenant": tenant, "change_id": change_id, "event": "apply_started", "actor": AGENT,
+-         "details": {}},
++        None,
+     )
++    if claimed:
++        record_event(path, tenant, change_id, "apply_started", AGENT, {})
++    return claimed
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_audit.py::test_01_lifecycle_events_in_order_and_match_the_proposal" "tests/test_audit.py::test_13_claim_records_apply_started_and_a_crash_after_it_leaves_applying" "tests/test_audit.py::test_14_claim_and_its_apply_started_event_are_one_transaction"`
+```
+tests\test_audit.py ..F                                                  [100%]
+...
+        monkeypatch.setattr(store, "insert_event", insert_bad_event)
+        with pytest.raises(sqlite3.IntegrityError):
+            store.claim_for_apply(db_path, "acme", change_id)
+
+>       assert db_row(db_path, change_id)["status"] == "approved"  # the claim did not happen
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: assert 'applying' == 'approved'
+E
+E         - approved
+E         + applying
+
+tests\test_audit.py:459: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_audit.py::test_14_claim_and_its_apply_started_event_are_one_transaction
+========================= 1 failed, 2 passed in 1.40s =========================
+```
+What changes: when nothing fails, nothing visible changes. Tests 1 and 13 still pass because the event
+is still written, just a moment later, which is why test 14 was added. When the event insert fails,
+the claim has already committed: the proposal sits in 'applying' with no apply_started in the trail,
+and apply_change gets an exception before its PUT.

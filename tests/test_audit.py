@@ -155,16 +155,18 @@ async def test_01_lifecycle_events_in_order_and_match_the_proposal(db_path, caps
     assert [(e["event"], e["actor"], e["change_id"], e["tenant"]) for e in events] == [
         ("proposed", "agent", change_id, "acme"),
         ("approved", "hr-lead", change_id, "acme"),
+        ("apply_started", "agent", change_id, "acme"),
         ("applied", "agent", change_id, "acme"),
     ]
     assert [e["id"] for e in events] == sorted(e["id"] for e in events)
-    proposed, approved, applied = events
+    proposed, approved, started, applied = events
     row = db_row(db_path, change_id)
 
     assert proposed["at"] == row["created_at"]
     assert proposed["details"] == {"key": KEY, "from": 24, "base_version": 1, "to": 30, "rollback_of": None}
     assert approved["at"] == row["decided_at"]
     assert approved["actor"] == row["decided_by"]
+    assert started["details"] == {}
     assert applied["at"] == row["applied_at"]
     assert applied["details"] == {"key": KEY, "from": 24, "to": 30, "version": 2}
     assert row["applied_version"] == 2
@@ -239,7 +241,7 @@ async def test_05_audit_events_are_append_only(db_path, capsys):
     async with connect(db_path) as (client, _, _):
         await applied_change(client, capsys, db_path)
     before = raw_rows(db_path, "SELECT * FROM audit_events ORDER BY id")
-    assert len(before) == 3
+    assert len(before) == 4
 
     conn = sqlite3.connect(db_path)
     try:
@@ -380,13 +382,14 @@ async def test_11_cli_audit_and_no_tool_can_approve_or_reject(db_path, capsys):
     code, out, _ = approver(capsys, db_path, "acme", "audit")
     assert code == 0
     lines = out.strip().splitlines()
-    assert len(lines) == 3
-    for line, (event, actor) in zip(lines, [("proposed", "agent"), ("approved", "hr-lead"), ("applied", "agent")]):
+    assert len(lines) == 4
+    expected = [("proposed", "agent"), ("approved", "hr-lead"), ("apply_started", "agent"), ("applied", "agent")]
+    for line, (event, actor) in zip(lines, expected):
         assert event in line and actor in line and change_id in line
 
     code, out, _ = approver(capsys, db_path, "acme", "audit", "--change-id", change_id)
     assert code == 0
-    assert len(out.strip().splitlines()) == 3
+    assert len(out.strip().splitlines()) == 4
     code, out, _ = approver(capsys, db_path, "emptyco", "audit")
     assert code == 0
     assert change_id not in out
@@ -400,6 +403,7 @@ async def test_11_cli_audit_and_no_tool_can_approve_or_reject(db_path, capsys):
         "get_proposal",
         "apply_change",
         "propose_rollback",
+        "cost_report",
     }
     for tool in tools:
         names = [tool.name, *tool.input_schema.get("properties", {})]
@@ -419,3 +423,38 @@ async def test_12_cli_decide_refusals_are_recorded_with_the_deciders_name(db_pat
     assert (late["event"], late["actor"], late["change_id"]) == ("decide_refused", "late-reviewer", change_id)
     assert "approved" in late["details"]["reason"]
     assert (missing["event"], missing["actor"], missing["change_id"]) == ("decide_refused", "hr-lead", None)
+
+
+def test_13_claim_records_apply_started_and_a_crash_after_it_leaves_applying(db_path):
+    store.init_db(db_path)
+    change_id = store.create_proposal(db_path, "acme", KEY, 24, 1, 30)["change_id"]
+    assert store.decide(db_path, "acme", change_id, "approved", "hr-lead")
+
+    # Simulated crash: only the claim runs; apply_change never gets to its PUT or its outcome event.
+    assert store.claim_for_apply(db_path, "acme", change_id) is True
+
+    assert [(e["event"], e["actor"], e["change_id"]) for e in db_events(db_path)] == [
+        ("proposed", "agent", change_id),
+        ("approved", "hr-lead", change_id),
+        ("apply_started", "agent", change_id),
+    ]
+    assert db_row(db_path, change_id)["status"] == "applying"
+
+
+def test_14_claim_and_its_apply_started_event_are_one_transaction(db_path, monkeypatch):
+    store.init_db(db_path)
+    change_id = store.create_proposal(db_path, "acme", KEY, 24, 1, 30)["change_id"]
+    assert store.decide(db_path, "acme", change_id, "approved", "hr-lead")
+    before = db_events(db_path)
+
+    real_insert = store.insert_event
+
+    def insert_bad_event(conn, **event):
+        real_insert(conn, **{**event, "event": "not-an-event"})  # fails the CHECK constraint
+
+    monkeypatch.setattr(store, "insert_event", insert_bad_event)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.claim_for_apply(db_path, "acme", change_id)
+
+    assert db_row(db_path, change_id)["status"] == "approved"  # the claim did not happen
+    assert db_events(db_path) == before

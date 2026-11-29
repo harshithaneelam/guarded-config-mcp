@@ -141,7 +141,11 @@ async def test_08_capabilities_match_mock_api_keys():
             "effect": "dry-run: proposes undoing an applied change; needs approval like any change",
         },
     ]
-    assert {entry["key"] for entry in caps["read"]} == set(VALIDATORS)
+    assert {entry["key"] for entry in caps["read"] if "key" in entry} == set(VALIDATORS)
+    assert caps["read"][-1] == {
+        "tool": "cost_report",
+        "effect": "per-tool call counts, latency and bytes; token counts are estimates",
+    }
 
 
 def git_or_unknown(*args):

@@ -92,6 +92,7 @@ async def test_03_stdio_server_starts_and_degrades_without_mock_api(tmp_path):
         "get_proposal",
         "apply_change",
         "propose_rollback",
+        "cost_report",
     }
 
     assert info.is_error is False

@@ -254,5 +254,6 @@ async def test_10_tool_names_have_no_approve_or_reject(db_path):
         "get_proposal",
         "apply_change",
         "propose_rollback",
+        "cost_report",
     }
     assert not [name for name in names if "approve" in name or "reject" in name]
