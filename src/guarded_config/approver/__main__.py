@@ -5,8 +5,10 @@
     python -m guarded_config.approver --db PATH --tenant ID approve CHANGE_ID --as NAME
     python -m guarded_config.approver --db PATH --tenant ID reject CHANGE_ID --as NAME [--reason TEXT]
     python -m guarded_config.approver --db PATH --tenant ID audit [--change-id ID]
+    python -m guarded_config.approver --db PATH --tenant ID costs
 
-Exit codes: 0 success, 1 refused transition (reason on stderr), 2 bad arguments.
+Exit codes: 0 success, 1 refused transition (reason on stderr), 2 bad arguments, or a database
+file whose layout this build doesn't know (checked read-only before every command).
 A refused approve or reject is recorded in the audit trail as decide_refused, with the --as name.
 The settings it decides on live in the MOCK configuration API.
 """
@@ -18,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from guarded_config.mcp_server import store
+from guarded_config.mcp_server.server import TOKEN_NOTE
 
 STATUSES = ("pending", "approved", "applying", "applied", "rejected", "failed")
 
@@ -46,6 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     audit_cmd = commands.add_parser("audit", help="print this tenant's audit events, oldest first")
     audit_cmd.add_argument("--change-id", dest="change_id")
+
+    commands.add_parser("costs", help="print this tenant's per-tool call costs (read-only)")
     return parser
 
 
@@ -59,6 +64,22 @@ def print_proposal(proposal: dict[str, Any]) -> None:
     print(f"key:       {proposal['key']}")
     print(f"from:      {show_value(proposal['old_value'])} (version {proposal['base_version']})")
     print(f"to:        {show_value(proposal['new_value'])}")
+
+
+def cost_cells(name: str, entry: dict[str, Any]) -> list[str]:
+    return [name, str(entry["calls"]), str(entry["errors"]), f"{entry['avg_ms']:.2f}",
+            str(entry["est_output_tokens"]), str(entry["mock_http_calls"])]
+
+
+def print_costs(report: dict[str, Any]) -> None:
+    """One line per tool and a totals line, columns padded to their widest cell; then the token note."""
+    table = [["tool", "calls", "errors", "avg_ms", "est_output_tokens", "mock_http_calls"]]
+    table += [cost_cells(name, entry) for name, entry in report["tools"].items()]
+    table.append(cost_cells("total", report["totals"]))
+    widths = [max(len(row[i]) for row in table) for i in range(len(table[0]))]
+    for row in table:
+        print("  ".join([row[0].ljust(widths[0])] + [cell.rjust(w) for cell, w in zip(row[1:], widths[1:])]))
+    print(f"token_note: {TOKEN_NOTE}")
 
 
 def refuse(message: str) -> int:
@@ -75,6 +96,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--db: no database file at {args.db}")
     if args.command in ("approve", "reject") and not args.name.strip():
         parser.error("--as must be a non-blank name")
+    try:
+        store.check_layout(args.db)
+    except store.SchemaMismatch as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+
+    if args.command == "costs":
+        print_costs(store.cost_report(args.db, args.tenant))
+        return 0
 
     if args.command == "list":
         proposals = store.list_proposals(args.db, args.tenant, args.status)

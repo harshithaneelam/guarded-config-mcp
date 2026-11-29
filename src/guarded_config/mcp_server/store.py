@@ -17,6 +17,7 @@ not part of any audit transaction; the server writes it fail-open.
 
 No migrations. A new database is stamped with PRAGMA user_version = SCHEMA_VERSION; a file that
 already has tables under another version is refused (SchemaMismatch) and must be deleted or migrated.
+check_layout does the same check read-only, for callers that must not create anything (the approver CLI).
 """
 
 import json
@@ -111,6 +112,20 @@ def init_db(path: str | Path) -> None:
                 "delete the file or migrate it"
             )
         conn.executescript(SCHEMA + f"PRAGMA user_version = {SCHEMA_VERSION};")
+
+
+def check_layout(path: str | Path) -> None:
+    """Raise SchemaMismatch unless an existing file has this build's layout version. Opens the file
+    read-only (SQLite URI mode=ro), so it never creates a file or tables; a missing file is an
+    sqlite3.OperationalError."""
+    uri = Path(path).absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version != SCHEMA_VERSION:
+        raise SchemaMismatch(
+            f"database {path} has layout version {version}, but this build needs {SCHEMA_VERSION}; "
+            "delete the file or migrate it"
+        )
 
 
 def insert_event(

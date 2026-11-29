@@ -1045,3 +1045,50 @@ What changes: when nothing fails, nothing visible changes. Tests 1 and 13 still 
 is still written, just a moment later, which is why test 14 was added. When the event insert fails,
 the claim has already committed: the proposal sits in 'applying' with no apply_started in the trail,
 and apply_change gets an exception before its PUT.
+
+### f) Follow-up c: check_layout call removed from the approver CLI → test 1 fails (all 12 cases)
+
+Same script, new entry: `.venv/Scripts/python.exe m7_break.py f`; restore with
+`git checkout -- src/guarded_config/approver/__main__.py`, then `.venv/Scripts/python.exe -m pytest` → `158 passed`.
+
+```diff
+     if args.command in ("approve", "reject") and not args.name.strip():
+         parser.error("--as must be a non-blank name")
+-    try:
+-        store.check_layout(args.db)
+-    except store.SchemaMismatch as error:
+-        print(f"error: {error}", file=sys.stderr)
+-        return 2
++    # GUARD-BREAK: check_layout call removed
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone" -q --tb=line`
+```
+E   assert 0 == 2
+C:\Users\preet\projects\lever-ai-guarded-mcp\tests\test_cli_costs.py:105: assert 0 == 2
+...
+E   sqlite3.OperationalError: no such table: audit_events
+C:\Users\preet\projects\lever-ai-guarded-mcp\src\guarded_config\mcp_server\store.py:135: sqlite3.OperationalError: no such table: audit_events
+...
+E   sqlite3.OperationalError: no such table: tool_calls
+C:\Users\preet\projects\lever-ai-guarded-mcp\src\guarded_config\mcp_server\store.py:331: sqlite3.OperationalError: no such table: tool_calls
+=========================== short test summary info ===========================
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[list-m5_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[list-m6_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[show-m5_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[show-m6_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[approve-m5_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[approve-m6_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[reject-m5_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[reject-m6_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[audit-m5_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[audit-m6_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[costs-m5_layout]
+FAILED tests/test_cli_costs.py::test_01_cli_refuses_an_old_layout_and_leaves_the_file_alone[costs-m6_layout]
+12 failed in 1.08s
+```
+Two kinds of failure. Where the old file has the tables a command touches, the command runs and
+exits 0: list and show read it, and approve and reject on the M6 file write to it. Run by hand with
+the break in place, `approve c1 --as hr-lead` on the M6 fixture exited 0 and left the file at
+user_version 0 with c1 `approved` by hr-lead and an `approved` row in its audit_events. Where a table
+is missing (audit_events on M5, tool_calls on both), the CLI crashes with a traceback instead of the
+one-line exit 2.
