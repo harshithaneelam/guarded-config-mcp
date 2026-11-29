@@ -764,3 +764,110 @@ FAILED tests/test_concurrency.py::test_03_mock_compare_and_set_lets_one_put_win
 ```
 All 16 PUTs passed the version check on version 1 and all got 200; each wrote version 2, so the
 version number alone would not reveal that 15 writes were lost.
+
+## M6 — audit and rollback
+
+The edits were made with a throwaway patch script (exact text replacement, kept in the session
+scratchpad, not in the repo): `.venv/Scripts/python.exe m6_break.py a|b|c`.
+Before the breaks: `git add -A`. Each restore: `git checkout -- <file>` (then `git diff` on the file
+is empty). After all three restores: `.venv/Scripts/python.exe -m pytest` → `132 passed`.
+
+### a) Append-only triggers dropped → test 5 fails
+
+```diff
+-CREATE TRIGGER IF NOT EXISTS audit_events_no_update BEFORE UPDATE ON audit_events
+-BEGIN
+-    SELECT RAISE(ABORT, 'audit_events is append-only');
+-END;
+-CREATE TRIGGER IF NOT EXISTS audit_events_no_delete BEFORE DELETE ON audit_events
+-BEGIN
+-    SELECT RAISE(ABORT, 'audit_events is append-only');
+-END;
++-- GUARD-BREAK: append-only triggers dropped
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_audit.py::test_05_audit_events_are_append_only"`
+```
+____________________ test_05_audit_events_are_append_only _____________________
+        conn = sqlite3.connect(db_path)
+        try:
+>           with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           Failed: DID NOT RAISE IntegrityError
+
+tests\test_audit.py:246: Failed
+=========================== short test summary info ===========================
+FAILED tests/test_audit.py::test_05_audit_events_are_append_only - Failed: DI...
+============================== 1 failed in 1.34s ==============================
+```
+A plain `UPDATE audit_events SET actor = 'someone-else'` went through: the trail could be rewritten.
+
+### b) decide's audit event written on a separate connection after the state change commits → test 6 fails
+
+```diff
+-    return update_one(
++    # GUARD-BREAK: state change commits first; the event goes on a separate connection afterwards
++    changed = update_one(
+         path,
+         "UPDATE proposals SET status = ?, decided_by = ?, decided_at = ?, decision_reason = ?"
+         " WHERE change_id = ? AND tenant = ? AND status = 'pending'",
+         (decision, name, at, reason, change_id, tenant),
+-        {"at": at, "tenant": tenant, "change_id": change_id, "event": decision, "actor": name,
+-         "details": {"reason": reason}},
++        None,
+     )
++    if changed:
++        record_event(path, tenant, change_id, decision, name, {"reason": reason})
++    return changed
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_audit.py::test_06_decide_and_its_audit_event_are_one_transaction"`
+```
+        monkeypatch.setattr(store, "insert_event", insert_bad_event)
+        with pytest.raises(sqlite3.IntegrityError):
+            store.decide(db_path, "acme", change_id, "approved", "hr-lead")
+
+        row = db_row(db_path, change_id)
+>       assert row["status"] == "pending"
+E       AssertionError: assert 'approved' == 'pending'
+E
+E         - pending
+E         + approved
+
+tests\test_audit.py:272: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_audit.py::test_06_decide_and_its_audit_event_are_one_transaction
+============================== 1 failed in 1.15s ==============================
+```
+The audit insert failed and decide raised, but the approval had already committed: an approved
+proposal with no 'approved' event in the trail.
+
+### c) Rollback based on a fresh GET of the current version instead of applied_version → test 10 fails
+
+```diff
+-        key, base_version = original["key"], original["applied_version"]
++        key = original["key"]  # GUARD-BREAK: base_version from a fresh GET, not applied_version
++        base_version = (await mock_get(f"/settings/{key}")).json()["version"]
+```
+Test: `.venv/Scripts/python.exe -m pytest "tests/test_audit.py::test_10_rollback_after_someone_else_edited_fails_stale"`
+```
+    async def test_10_rollback_after_someone_else_edited_fails_stale(db_path, capsys):
+        async with connect(db_path) as (client, mock_app, _):
+            original = await applied_change(client, capsys, db_path)  # 24 -> 30, version 2
+            await mock_put(mock_app, 35, expected_version=2)  # someone else: version 3
+            result = await rollback(client, original)
+            assert result.is_error is False, text(result)
+            rollback_id = result.structured_content["change_id"]
+            approver(capsys, db_path, "acme", "approve", rollback_id, "--as", "hr-lead")
+            applied = await apply(client, rollback_id)
+            setting = await mock_setting(mock_app)
+>       assert applied.is_error is True
+E       AssertionError: assert False is True
+E        +  where False = CallToolResult(meta={'io.modelcontextprotocol/serverInfo': {'name': 'guarded-config-mcp', 'version': '0.0.1'}}, conten...ersion': 3}, 'to': {'value': 24}, 'version': 4, 'applied': True, 'mock': True}, is_error=False, result_type='complete').is_error
+
+tests\test_audit.py:369: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_audit.py::test_10_rollback_after_someone_else_edited_fails_stale
+============================== 1 failed in 1.44s ==============================
+```
+The same break rerun with `--showlocals` printed the MOCK's own GET:
+`setting = {'key': 'leave.annual_days', 'value': 24, 'version': 4}`. The rollback silently
+overwrote the other person's 35 (version 3) with 24; the proposal's "from" still claimed 30.

@@ -174,7 +174,10 @@ async def test_07_get_proposal_returns_the_stored_proposal(db_path):
     row = db_rows(db_path)[0]
     stored = {**row, "old_value": json.loads(row["old_value"]), "new_value": json.loads(row["new_value"])}
     assert fetched.is_error is False
-    assert fetched.structured_content == {**stored, "mock": True}
+    content = dict(fetched.structured_content)
+    history = content.pop("history")  # since M6; covered in tests/test_audit.py
+    assert content == {**stored, "mock": True}
+    assert [(event["event"], event["change_id"]) for event in history] == [("proposed", row["change_id"])]
 
 
 async def test_08_other_tenant_cannot_see_the_proposal(db_path):
@@ -250,5 +253,6 @@ async def test_10_tool_names_have_no_approve_or_reject(db_path):
         "propose_change",
         "get_proposal",
         "apply_change",
+        "propose_rollback",
     }
     assert not [name for name in names if "approve" in name or "reject" in name]

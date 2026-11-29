@@ -6,6 +6,8 @@ module never imports guarded_config.mock_api. The validation rules below are the
 own copy of the MOCK's rules (decision 0006); a drift test keeps the two in line.
 propose_change only reads from the MOCK API and records a pending proposal. apply_change writes
 only a proposal a human approved out of band (approver CLI); no tool here can approve or reject.
+propose_rollback is a dry run too: it records a pending proposal that undoes an applied one.
+Every state change and every refusal is recorded in the store's append-only audit trail.
 """
 
 import importlib.metadata
@@ -107,6 +109,15 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
     def unexpected(response: httpx.Response) -> ToolError:
         return ToolError(f"MOCK API returned unexpected status {response.status_code}")
 
+    def audit(event: str, change_id: str | None, details: dict[str, Any]) -> None:
+        """Record an MCP-side event that changes no state (refusals, unknown outcomes)."""
+        store.record_event(db_path, tenant_id, change_id, event, store.AGENT, details)
+
+    def refuse_proposal(key: str, error: ToolError) -> ToolError:
+        # Details hold the key and the reason only: never a setting value.
+        audit("propose_refused", None, {"key": key, "reason": str(error)})
+        return error
+
     def out_of_scope(key: str) -> ToolError:
         return ToolError(f"out of scope: '{key}' is not covered; see capabilities")
 
@@ -115,8 +126,10 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
         return ToolError(f"no proposal '{change_id}' for this tenant")
 
     def cannot_apply(change_id: str, proposal: dict[str, Any] | None) -> ToolError:
-        """Why a proposal could not be claimed for apply. No HTTP happens on this path."""
+        """Why a proposal could not be claimed for apply; recorded as apply_refused. No HTTP happens here."""
         if proposal is None:
+            # change_id NULL: there is no proposal of this tenant to attach the event to.
+            audit("apply_refused", None, {"requested_change_id": change_id, "reason": "no proposal for this tenant"})
             return no_proposal(change_id)
         status = proposal["status"]
         reasons = {
@@ -126,7 +139,23 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
             "applied": f"already applied (version {proposal['applied_version']})",
             "failed": f"failed earlier ({proposal['failure_reason']}); propose the change again",
         }
-        return ToolError(f"cannot apply '{change_id}': {reasons.get(status, f'status is {status!r}')}")
+        reason = reasons.get(status, f"status is {status!r}")
+        audit("apply_refused", change_id, {"status": status, "reason": reason})
+        return ToolError(f"cannot apply '{change_id}': {reason}")
+
+    def cannot_roll_back(change_id: str, proposal: dict[str, Any] | None) -> ToolError | None:
+        """Why a proposal can't be rolled back (recorded as propose_refused), or None if it can."""
+        if proposal is None:
+            audit("propose_refused", None, {"rollback_of": change_id, "reason": "no proposal for this tenant"})
+            return no_proposal(change_id)
+        if proposal["status"] != "applied":
+            reason = f"not applied (status is '{proposal['status']}'); only an applied change can be rolled back"
+        elif proposal["old_value"] is None:
+            reason = "it created a new setting, and the MOCK API has no delete; it cannot be rolled back"
+        else:
+            return None
+        audit("propose_refused", change_id, {"rollback_of": change_id, "reason": reason})
+        return ToolError(f"cannot roll back '{change_id}': {reason}")
 
     @server.tool()
     async def list_settings() -> dict[str, Any]:
@@ -153,10 +182,10 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
     async def propose_change(key: str, value: Any) -> dict[str, Any]:
         """Dry run: record a proposed change for a human to approve. Changes nothing in the MOCK API."""
         if key not in MANIFEST:
-            raise out_of_scope(key)
+            raise refuse_proposal(key, out_of_scope(key))
         rule = MANIFEST[key]
         if not rule["validate"](value):
-            raise ToolError(f"invalid value for '{key}': {rule['description']}")
+            raise refuse_proposal(key, ToolError(f"invalid value for '{key}': {rule['description']}"))
 
         response = await mock_get(f"/settings/{key}")
         if response.status_code == 200:
@@ -189,11 +218,36 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
 
     @server.tool()
     async def get_proposal(change_id: str) -> dict[str, Any]:
-        """Get a proposal recorded by propose_change for this server's tenant."""
+        """Get a proposal for this server's tenant, with its audit history (oldest first)."""
         proposal = store.get_proposal(db_path, tenant_id, change_id)
         if proposal is None:
             raise no_proposal(change_id)
-        return {**proposal, "mock": True}
+        history = store.list_events(db_path, tenant_id, change_id)
+        return {**proposal, "history": history, "mock": True}
+
+    @server.tool()
+    async def propose_rollback(change_id: str) -> dict[str, Any]:
+        """Dry run: propose undoing an applied change. Needs human approval like any change; sends nothing."""
+        original = store.get_proposal(db_path, tenant_id, change_id)
+        refusal = cannot_roll_back(change_id, original)
+        if refusal is not None:
+            raise refusal
+        # Based on the version the original change produced, not a fresh read: if anyone changed
+        # the setting since, the MOCK's compare-and-set refuses the rollback as stale.
+        key, base_version = original["key"], original["applied_version"]
+        old_value, new_value = original["new_value"], original["old_value"]
+        proposal = store.create_proposal(db_path, tenant_id, key, old_value, base_version, new_value, change_id)
+        return {
+            "change_id": proposal["change_id"],
+            "status": proposal["status"],
+            "rollback_of": change_id,
+            "key": key,
+            "from": {"value": old_value, "version": base_version},
+            "to": {"value": new_value},
+            "applied": False,
+            "mock": True,
+            "next_step": NEXT_STEP,
+        }
 
     @server.tool()
     async def apply_change(change_id: str) -> dict[str, Any]:
@@ -211,13 +265,15 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
                 # base_version from the proposal: the MOCK refuses the write if the setting moved since.
                 json={"value": proposal["new_value"], "expected_version": proposal["base_version"]},
             )
-        except httpx.TransportError:
+        except httpx.TransportError as error:
             # The write may or may not have happened. Stay in 'applying'; never retry.
+            audit("apply_outcome_unknown", change_id, {"key": key, "reason": f"transport error: {type(error).__name__}"})
             raise ToolError(OUTCOME_UNKNOWN) from None
 
         if response.status_code == 200:
             version = response.json()["version"]
-            store.mark_applied(db_path, tenant_id, change_id, version)
+            moved = {"key": key, "from": proposal["old_value"], "to": proposal["new_value"]}
+            store.mark_applied(db_path, tenant_id, change_id, version, moved)
             return {
                 "change_id": change_id,
                 "status": "applied",
@@ -239,6 +295,7 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
             store.mark_failed(db_path, tenant_id, change_id, "rejected by MOCK API validation")
             raise ToolError("rejected by MOCK API validation; nothing was written")
         # Any other status: we can't tell whether it was written. Stay in 'applying'.
+        audit("apply_outcome_unknown", change_id, {"key": key, "reason": f"unexpected status {response.status_code}"})
         raise ToolError(f"MOCK API returned unexpected status {response.status_code}; {OUTCOME_UNKNOWN}")
 
     @server.tool()
@@ -251,6 +308,10 @@ def build_server(http: httpx.AsyncClient, tenant_id: str, db_path: str | Path) -
             "write": [
                 {"tool": "propose_change", "effect": "dry-run: records a pending proposal; changes nothing"},
                 {"tool": "apply_change", "effect": "applies only a proposal a human approved; once"},
+                {
+                    "tool": "propose_rollback",
+                    "effect": "dry-run: proposes undoing an applied change; needs approval like any change",
+                },
             ],
             "out_of_scope": [
                 "settings not listed in read",

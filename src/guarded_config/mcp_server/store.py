@@ -1,4 +1,4 @@
-"""Proposal store: SQLite via the stdlib, plain functions, one connection per call.
+"""Proposal and audit store: SQLite via the stdlib, plain functions, one connection per call.
 
 Values are stored as JSON text. An unset setting's old value is stored as SQL NULL.
 Every status change is one conditional UPDATE (WHERE ... AND status = <expected>); it took
@@ -8,7 +8,11 @@ Status flow:  pending → approved | rejected      (decide: the approver CLI, hu
               approved → applying                (claim_for_apply: apply_change)
               applying → applied | failed        (mark_applied / mark_failed)
 
-No migrations: a database created before a column was added must be deleted and recreated.
+Audit: audit_events is append-only (triggers refuse UPDATE and DELETE). A state change writes its
+event on the same connection, in the same transaction, so both happen or neither does.
+Refusals change no state and are recorded on their own with record_event.
+
+No migrations: a database created before a column or table was added must be deleted and recreated.
 """
 
 import json
@@ -35,10 +39,31 @@ CREATE TABLE IF NOT EXISTS proposals (
     decision_reason TEXT,
     applied_at      TEXT,
     applied_version INTEGER,
-    failure_reason  TEXT
-)
+    failure_reason  TEXT,
+    rollback_of     TEXT
+);
+CREATE TABLE IF NOT EXISTS audit_events (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    at        TEXT NOT NULL,
+    tenant    TEXT NOT NULL,
+    change_id TEXT,
+    event     TEXT NOT NULL CHECK (event IN
+                  ('proposed', 'propose_refused', 'approved', 'rejected', 'decide_refused',
+                   'applied', 'apply_refused', 'apply_failed', 'apply_outcome_unknown')),
+    actor     TEXT NOT NULL,
+    details   TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS audit_events_no_update BEFORE UPDATE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS audit_events_no_delete BEFORE DELETE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
 """
 DECISIONS = ("approved", "rejected")
+AGENT = "agent"  # actor for everything the MCP server does; CLI decisions use the approver's name
 
 
 def now() -> str:
@@ -52,9 +77,36 @@ def open_db(path: str | Path) -> sqlite3.Connection:
 
 
 def init_db(path: str | Path) -> None:
-    # closing() closes the connection; `with conn` commits (or rolls back on error).
+    # executescript runs several statements and commits them; closing() closes the connection.
+    with closing(open_db(path)) as conn:
+        conn.executescript(SCHEMA)
+
+
+def insert_event(
+    conn: sqlite3.Connection, *, at: str, tenant: str, change_id: str | None, event: str, actor: str, details: dict
+) -> None:
+    """Append one audit event on the caller's connection, so inside the caller's transaction."""
+    conn.execute(
+        "INSERT INTO audit_events (at, tenant, change_id, event, actor, details) VALUES (?, ?, ?, ?, ?, ?)",
+        (at, tenant, change_id, event, actor, json.dumps(details)),
+    )
+
+
+def record_event(path: str | Path, tenant: str, change_id: str | None, event: str, actor: str, details: dict) -> None:
+    """Record an event that goes with no state change (a refusal, or an outcome nobody knows yet)."""
     with closing(open_db(path)) as conn, conn:
-        conn.execute(SCHEMA)
+        insert_event(conn, at=now(), tenant=tenant, change_id=change_id, event=event, actor=actor, details=details)
+
+
+def list_events(path: str | Path, tenant: str, change_id: str | None = None) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM audit_events WHERE tenant = ?"
+    params: tuple[Any, ...] = (tenant,)
+    if change_id is not None:
+        sql += " AND change_id = ?"
+        params += (change_id,)
+    with closing(open_db(path)) as conn:
+        rows = conn.execute(sql + " ORDER BY id", params).fetchall()
+    return [{**dict(row), "details": json.loads(row["details"])} for row in rows]
 
 
 def row_to_proposal(row: sqlite3.Row) -> dict[str, Any]:
@@ -65,7 +117,13 @@ def row_to_proposal(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def create_proposal(
-    path: str | Path, tenant: str, key: str, old_value: Any, base_version: int, new_value: Any
+    path: str | Path,
+    tenant: str,
+    key: str,
+    old_value: Any,
+    base_version: int,
+    new_value: Any,
+    rollback_of: str | None = None,
 ) -> dict[str, Any]:
     proposal = {
         "change_id": uuid.uuid4().hex,
@@ -76,11 +134,13 @@ def create_proposal(
         "new_value": new_value,
         "status": "pending",
         "created_at": now(),
+        "rollback_of": rollback_of,
     }
     with closing(open_db(path)) as conn, conn:
         conn.execute(
-            "INSERT INTO proposals (change_id, tenant, key, old_value, base_version, new_value, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO proposals"
+            " (change_id, tenant, key, old_value, base_version, new_value, status, created_at, rollback_of)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 proposal["change_id"],
                 tenant,
@@ -90,7 +150,23 @@ def create_proposal(
                 json.dumps(new_value),
                 proposal["status"],
                 proposal["created_at"],
+                rollback_of,
             ),
+        )
+        insert_event(
+            conn,
+            at=proposal["created_at"],
+            tenant=tenant,
+            change_id=proposal["change_id"],
+            event="proposed",
+            actor=AGENT,
+            details={
+                "key": key,
+                "from": old_value,
+                "base_version": base_version,
+                "to": new_value,
+                "rollback_of": rollback_of,
+            },
         )
     return proposal
 
@@ -112,10 +188,15 @@ def list_proposals(path: str | Path, tenant: str, status: str | None = None) -> 
     return [row_to_proposal(row) for row in rows]
 
 
-def update_one(path: str | Path, sql: str, params: tuple[Any, ...]) -> bool:
-    """Run one conditional UPDATE; True only if it changed exactly one row."""
+def update_one(path: str | Path, sql: str, params: tuple[Any, ...], event: dict[str, Any] | None) -> bool:
+    """Run one conditional UPDATE; True only if it changed exactly one row. When it did and an
+    event is given, the event is inserted in the same transaction: if the insert fails, so does the update."""
     with closing(open_db(path)) as conn, conn:
-        return conn.execute(sql, params).rowcount == 1
+        if conn.execute(sql, params).rowcount != 1:
+            return False
+        if event is not None:
+            insert_event(conn, **event)
+        return True
 
 
 def decide(
@@ -126,30 +207,38 @@ def decide(
         raise ValueError(f"decision must be one of {DECISIONS}")
     if not by or not by.strip():
         raise ValueError("the deciding person's name must be non-blank")
+    at, name = now(), by.strip()
     return update_one(
         path,
         "UPDATE proposals SET status = ?, decided_by = ?, decided_at = ?, decision_reason = ?"
         " WHERE change_id = ? AND tenant = ? AND status = 'pending'",
-        (decision, by.strip(), now(), reason, change_id, tenant),
+        (decision, name, at, reason, change_id, tenant),
+        {"at": at, "tenant": tenant, "change_id": change_id, "event": decision, "actor": name,
+         "details": {"reason": reason}},
     )
 
 
 def claim_for_apply(path: str | Path, tenant: str, change_id: str) -> bool:
-    """approved → applying. Only one caller can win this for a given proposal."""
+    """approved → applying. Only one caller can win this for a given proposal.
+    No event of its own: apply_change follows it with applied, apply_failed or apply_outcome_unknown."""
     return update_one(
         path,
         "UPDATE proposals SET status = 'applying' WHERE change_id = ? AND tenant = ? AND status = 'approved'",
         (change_id, tenant),
+        None,
     )
 
 
-def mark_applied(path: str | Path, tenant: str, change_id: str, version: int) -> bool:
-    """applying → applied, recording the version the MOCK API reported."""
+def mark_applied(path: str | Path, tenant: str, change_id: str, version: int, details: dict[str, Any]) -> bool:
+    """applying → applied, recording the version the MOCK API reported. details: key, from, to."""
+    at = now()
     return update_one(
         path,
         "UPDATE proposals SET status = 'applied', applied_at = ?, applied_version = ?"
         " WHERE change_id = ? AND tenant = ? AND status = 'applying'",
-        (now(), version, change_id, tenant),
+        (at, version, change_id, tenant),
+        {"at": at, "tenant": tenant, "change_id": change_id, "event": "applied", "actor": AGENT,
+         "details": {**details, "version": version}},
     )
 
 
@@ -160,4 +249,6 @@ def mark_failed(path: str | Path, tenant: str, change_id: str, reason: str) -> b
         "UPDATE proposals SET status = 'failed', failure_reason = ?"
         " WHERE change_id = ? AND tenant = ? AND status = 'applying'",
         (reason, change_id, tenant),
+        {"at": now(), "tenant": tenant, "change_id": change_id, "event": "apply_failed", "actor": AGENT,
+         "details": {"reason": reason}},
     )

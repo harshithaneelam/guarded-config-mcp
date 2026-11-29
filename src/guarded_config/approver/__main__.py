@@ -4,8 +4,10 @@
     python -m guarded_config.approver --db PATH --tenant ID show CHANGE_ID
     python -m guarded_config.approver --db PATH --tenant ID approve CHANGE_ID --as NAME
     python -m guarded_config.approver --db PATH --tenant ID reject CHANGE_ID --as NAME [--reason TEXT]
+    python -m guarded_config.approver --db PATH --tenant ID audit [--change-id ID]
 
 Exit codes: 0 success, 1 refused transition (reason on stderr), 2 bad arguments.
+A refused approve or reject is recorded in the audit trail as decide_refused, with the --as name.
 The settings it decides on live in the MOCK configuration API.
 """
 
@@ -41,6 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--as", dest="name", required=True, help="who is deciding")
         if name == "reject":
             cmd.add_argument("--reason")
+
+    audit_cmd = commands.add_parser("audit", help="print this tenant's audit events, oldest first")
+    audit_cmd.add_argument("--change-id", dest="change_id")
     return parser
 
 
@@ -82,9 +87,23 @@ def main(argv: list[str] | None = None) -> int:
             print("no proposals")
         return 0
 
+    if args.command == "audit":
+        events = store.list_events(args.db, args.tenant, args.change_id)
+        for e in events:
+            print(f"{e['id']}  {e['at']}  {e['event']:<21}  {e['actor']}  {e['change_id'] or '-'}  {json.dumps(e['details'])}")
+        if not events:
+            print("no events")
+        return 0
+
     proposal = store.get_proposal(args.db, args.tenant, args.change_id)
     if proposal is None:
-        return refuse(f"no proposal '{args.change_id}' for tenant '{args.tenant}'")
+        message = f"no proposal '{args.change_id}' for tenant '{args.tenant}'"
+        if args.command != "show":
+            store.record_event(
+                args.db, args.tenant, None, "decide_refused", args.name.strip(),
+                {"requested_change_id": args.change_id, "reason": "no proposal for this tenant"},
+            )
+        return refuse(message)
     if args.command == "show":
         print_proposal(proposal)
         return 0
@@ -94,7 +113,12 @@ def main(argv: list[str] | None = None) -> int:
     decided = store.decide(args.db, args.tenant, args.change_id, decision, args.name, reason)
     current = store.get_proposal(args.db, args.tenant, args.change_id)  # re-read: show the status now
     if not decided:
-        return refuse(f"proposal is '{current['status']}'; only a 'pending' proposal can be decided")
+        message = f"proposal is '{current['status']}'; only a 'pending' proposal can be decided"
+        store.record_event(
+            args.db, args.tenant, args.change_id, "decide_refused", args.name.strip(),
+            {"decision": decision, "status": current["status"], "reason": message},
+        )
+        return refuse(message)
     print_proposal(current)
     print(f"{decision} by {current['decided_by']}")
     return 0
