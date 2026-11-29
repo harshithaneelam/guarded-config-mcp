@@ -2,6 +2,8 @@
 
 The SaaS configuration API in this project is a MOCK.
 
+**Status: complete (2026-11-29).** All milestones M0–M8 are done; see the README for results and limits.
+
 ## Milestones
 - **M0** — Skeleton: project layout, smoke tests, CLAUDE.md, plan, decision records.
 - **M1** — MOCK config API (separate FastAPI app).
